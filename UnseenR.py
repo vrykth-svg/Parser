@@ -57,7 +57,7 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional, Sequence
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
@@ -74,7 +74,7 @@ except ImportError:
     types = None
 
 APP_NAME = "UnseenR"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.1.0"
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = Path(os.getenv("UNSEENR_ENV", str(BASE_DIR / ".env.unseenr"))).expanduser().resolve()
 LEGACY_ENV_FILE = BASE_DIR / ".env"
@@ -213,6 +213,29 @@ class Settings:
     grep_retries: int = 2
     grep_cooldown: int = 900
     notify_live: bool = True
+    # --- UnseenR 2.0: throughput / profiles ---
+    speed_profile: str = "balanced"
+    discovery_workers: int = 4
+    validation_loop_workers: int = 2
+    validation_loops: int = 2
+    live_quota: int = 4
+    retry_quota: int = 8
+    new_quota: int = 16
+    per_base_parallel: int = 4
+    probe_parallel: int = 8
+    early_exit_probes: bool = True
+    max_recheck_passes: int = 3
+    failure_backoff_scale: float = 1.6
+    max_retry_after: int = 1800
+    # --- UnseenR 2.1: focus, freshness, notification dedupe ---
+    generic_bias: bool = True
+    generic_pool_multiplier: int = 6
+    notify_dedupe: bool = True
+    notify_window_min: int = 60
+    model_catalog_ttl: int = 1800
+    auto_tune: bool = True
+    target_date_window: str = "2026-11-01..2026-12-29"
+    fresh_window_days: int = 59
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -245,7 +268,47 @@ class Settings:
             grep_retries=env_int("GREPAPP_RETRIES", 2, 0, 4),
             grep_cooldown=env_int("GREPAPP_COOLDOWN_SEC", 900, 30, 86400),
             notify_live=env_bool("NOTIFY_LIVE", True),
+            speed_profile=os.getenv("SPEED_PROFILE", "balanced").strip().lower() or "balanced",
+            discovery_workers=env_int("DISCOVERY_WORKERS", 4, 1, 16),
+            validation_loop_workers=env_int("VALIDATION_LOOPS", 2, 1, 8),
+            validation_loops=env_int("VALIDATION_LOOPS", 2, 1, 8),
+            live_quota=env_int("LIVE_QUOTA", 4, 1, 64),
+            retry_quota=env_int("RETRY_QUOTA", 8, 1, 64),
+            new_quota=env_int("NEW_QUOTA", 16, 1, 128),
+            per_base_parallel=env_int("PER_BASE_PARALLEL", 4, 1, 16),
+            probe_parallel=env_int("PROBE_PARALLEL", 8, 1, 32),
+            early_exit_probes=env_bool("EARLY_EXIT_PROBES", True),
+            max_recheck_passes=env_int("MAX_RECHECK_PASSES", 3, 1, 8),
+            failure_backoff_scale=env_float("FAILURE_BACKOFF_SCALE", 1.6, 1.0, 4.0),
+            max_retry_after=env_int("MAX_RETRY_AFTER", 1800, 60, 7200),
+            generic_bias=env_bool("GENERIC_BIAS", True),
+            generic_pool_multiplier=env_int("GENERIC_POOL_MULTIPLIER", 6, 1, 24),
+            notify_dedupe=env_bool("NOTIFY_DEDUPE", True),
+            notify_window_min=env_int("NOTIFY_WINDOW_MIN", 60, 1, 1440),
+            model_catalog_ttl=env_int("MODEL_CATALOG_TTL", 1800, 60, 86400),
+            auto_tune=env_bool("AUTO_TUNE", True),
+            target_date_window=os.getenv("TARGET_DATE_WINDOW", "2026-11-01..2026-12-29").strip(),
+            fresh_window_days=env_int("FRESH_WINDOW_DAYS", 59, 1, 3650),
         )
+
+    def profile_overrides(self) -> "Settings":
+        """SPEED_PROFILE меняет только пропускную способность; proof-правила неизменны."""
+        profiles = {
+            "safe": dict(validation_workers=4, discovery_workers=2, validation_loop_workers=1,
+                         validation_loops=1, per_base_parallel=2, probe_parallel=4, query_batch=6),
+            "balanced": dict(validation_workers=8, discovery_workers=4, validation_loop_workers=2,
+                             validation_loops=2, per_base_parallel=4, probe_parallel=8, query_batch=8),
+            "fast": dict(validation_workers=16, discovery_workers=8, validation_loop_workers=4,
+                         validation_loops=4, per_base_parallel=8, probe_parallel=16, query_batch=12),
+            "turbo": dict(validation_workers=24, discovery_workers=12, validation_loop_workers=6,
+                          validation_loops=6, per_base_parallel=12, probe_parallel=24, query_batch=16),
+        }
+        chosen = profiles.get(self.speed_profile)
+        if not chosen:
+            raise ValueError("SPEED_PROFILE: safe|balanced|fast|turbo")
+        values = dataclasses.asdict(self)
+        values.update(chosen)
+        return dataclasses.replace(self, **values)
 
     def validate_for_run(self) -> None:
         if not re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{20,}", self.bot_token):
@@ -258,7 +321,7 @@ class Settings:
 
 load_env()
 inherit_legacy_secrets()
-CFG = Settings.from_env()
+CFG = Settings.from_env().profile_overrides()
 
 
 class RedactingFilter(logging.Filter):
@@ -376,26 +439,133 @@ MODEL_SPECS = (
               ("deepseek-v4.1-flash", "deepseek-v4.1", "deepseek-v4")),
 )
 NON_CHAT_MODEL = re.compile(
-    r"(?:embed|rerank|moderation|safety|guard(?:rail)?|classifier|whisper|"
-    r"(?:^|[-_])(?:tts|asr|stt|ocr|clip)(?:[-_]|$)|diffusion|image-generat|"
-    r"text-to-(?:image|speech|video)|transcribe)", re.I)
+    r"(?:embed|rerank|moderation|safety|guard(?:rail)?|classifier|whisper|transcribe)", re.I)
 EXCLUDED_BRANDS = re.compile(r"(?:^|[./_-])(?:nvidia|xai|grok)(?:[./_-]|$)", re.I)
 
+# --- 2.0: все типы моделей, а не только текстовые ---
+IMAGE_MODEL = re.compile(
+    r"(?:^|[-_/.])(?:gpt-image|dall-?e|imagen|flux|stable-diffusion|sdxl|sd3|midjourney|ideogram|"
+    r"recraft|seedream|kolors|cogview|wanx|hidream|kandinsky|qwen-image|z-image|photon|"
+    r"jimeng|doubao-seedream|nano-banana|image-generation|imagegen)(?:[-_/.]|$)", re.I)
+VIDEO_MODEL = re.compile(
+    r"(?:^|[-_/.])(?:veo|sora|kling|seedance|runway|gen-?[34]|pika|luma|ray-?[12]|hailuo|"
+    r"minimax-video|hunyuan-video|wan-?[0-9]|cogvideox|mochi|vidu|jimeng-video|"
+    r"video-generation|videogen)(?:[-_/.]|$)", re.I)
+TTS_MODEL = re.compile(
+    r"(?:^|[-_/.])(?:tts|speech|voice|audio|transcribe|realtime|text-to-speech|"
+    r"eleven|vits|cosyvoice|chat-tts|gpt-4o-mini-tts|sonic|playht|fish-speech|"
+    r"kokoro|melotts)(?:[-_/.]|$)", re.I)
 
-def model_family(model: str) -> Optional[ModelSpec]:
-    compact = (model or "").strip().lower().replace("models/", "", 1).split(":", 1)[0]
-    if not compact or NON_CHAT_MODEL.search(compact) or EXCLUDED_BRANDS.search(compact):
+
+@dataclass(frozen=True, slots=True)
+class MediaSpec:
+    family: str
+    rank: int
+    patterns: tuple[str, ...]
+    probes: tuple[str, ...]
+    kind: str = ""
+
+
+MEDIA_SPECS = (
+    MediaSpec("GPT Image / DALL-E", 100,
+              (r"gpt-image(?:[-.]\d+)?", r"dall-?e(?:-?[23])?"),
+              ("gpt-image-1", "gpt-image-2", "dall-e-3", "dall-e-2"), "image"),
+    MediaSpec("Flux / SD / Imagen", 105,
+              (r"flux(?:\d|[-.]?pro|[-.]?dev|[-.]?schnell|[-.]?kontext)?", r"imagen(?:[-.]\d+)?",
+               r"stable-diffusion(?:[-.]\d+)?", r"sd(?:xl|3(?:[-.]\d+)?)", r"seedream(?:[-.]?\d+)?",
+               r"qwen-image(?:[-.]?\d+)?", r"cogview(?:[-.]?\d+)?", r"kolors", r"hidream",
+               r"midjourney", r"ideogram", r"recraft", r"kandinsky(?:[-.]?\d+)?", r"nano-banana"),
+              ("flux-1.1-pro", "flux.1-dev", "imagen-4", "seedream-4", "qwen-image",
+               "stable-diffusion-3.5", "sd3.5", "cogview-4", "nano-banana"), "image"),
+    MediaSpec("Veo / Sora / Kling", 110,
+              (r"veo(?:[-.]?\d+(?:[-.]\d+)?)?", r"sora(?:[-.]?\d+)?", r"kling(?:[-.]?\d+(?:[-.]\d+)?)?",
+               r"seedance(?:[-.]?\d+(?:[-.]\d+)?)?", r"runway", r"gen-?[34]", r"pika(?:[-.]?\d+)?",
+               r"luma", r"ray-?[12]", r"hailuo", r"hunyuan-video", r"wan-?[0-9](?:[.-]\d+)?",
+               r"cogvideox", r"mochi", r"vidu"),
+              ("veo-3", "sora-2", "sora", "kling-v2", "seedance-1", "hailuo-02",
+               "hunyuan-video", "wan2.1", "runway-gen4"), "video"),
+    MediaSpec("TTS / Audio", 120,
+              (r"tts(?:[-.]?\d+[a-z0-9.-]*)?", r"gpt-4o-mini-tts", r"eleven[a-z0-9-]*",
+               r"cosyvoice\d*", r"chat-tts", r"kokoro", r"fish-speech", r"sonic-?\d*",
+               r"speech-[a-z0-9.-]+", r"voice-[a-z0-9.-]+", r"voice-?[a-za-z]+"),
+              ("gpt-4o-mini-tts", "tts-1", "tts-1-hd", "eleven_multilingual_v2",
+               "cosyvoice2", "kokoro", "fish-speech"), "tts"),
+)
+
+
+def clean_model_name(model: str) -> str:
+    return (model or "").strip().removeprefix("models/").split(":", 1)[0].lower()
+
+
+def model_kind(model: str) -> str:
+    """text | image | video | tts; пустая строка — нецелевая или исключённая."""
+    compact = clean_model_name(model)
+    if not compact or EXCLUDED_BRANDS.search(compact):
+        return ""
+    if TTS_MODEL.search(compact):
+        return "tts"
+    if IMAGE_MODEL.search(compact):
+        return "image"
+    if VIDEO_MODEL.search(compact):
+        return "video"
+    if NON_CHAT_MODEL.search(compact):
+        return ""
+    return "text"
+
+
+def model_family(model: str) -> Optional[Any]:
+    compact = clean_model_name(model)
+    if not compact or EXCLUDED_BRANDS.search(compact) or NON_CHAT_MODEL.search(compact):
+        return None
+    if model_kind(model) != "text":
         return None
     return next((spec for spec in MODEL_SPECS
                  if any(re.search(pattern, compact, re.I) for pattern in spec.patterns)), None)
 
 
+def media_spec(model: str) -> Optional[MediaSpec]:
+    kind = model_kind(model)
+    if kind not in {"image", "video", "tts"}:
+        return None
+    compact = clean_model_name(model)
+    return next((spec for spec in MEDIA_SPECS if spec.kind == kind
+                 and any(re.search(pattern, compact, re.I) for pattern in spec.patterns)), None)
+
+
 def is_target_model(model: str) -> bool:
-    return model_family(model) is not None
+    if not model_kind(model):
+        return False
+    return model_family(model) is not None or media_spec(model) is not None
+
+
+# --- 2.0: валидатор оригинальности модели ---
+MODEL_ID_OK = re.compile(r"^[a-z0-9][a-z0-9._:/@+-]{2,80}$", re.I)
+KNOWN_TEXT_FAMILIES = re.compile(
+    r"(?:^|[/-])(?:gpt|claude|kimi|moonshot|minimax|glm|qwen|deepseek|gemini|llama|mistral|"
+    r"mixtral|grok|command|o[134]|sonar|ernie|yi|baichuan|hunyuan|step|doubao|kling|"
+    r"nova|nemotron|phi|gemma|codestral|qwq|seed|veo|sora|dall-?e|flux|tts|whisper)(?:[-._/]|$)", re.I)
+VAGUE_MODEL = re.compile(r"^(?:model|gpt|custom|default|auto|test|unknown|none|null|-+)$", re.I)
+
+
+def model_authentic(model: str) -> bool:
+    """Отсев выдуманных/мусорных идентификаторов до присвоения LIVE.
+
+    Реальный ответ 4 уже доказывает, что модель существует, но имя должно
+    быть правдоподобным ID и принадлежать целевому семейству — иначе это
+    подмена прокси (или шлюз, отвечающий 4 на любой model).
+    """
+    name = (model or "").strip()
+    if not name or not MODEL_ID_OK.match(name):
+        return False
+    if VAGUE_MODEL.match(name):
+        return False
+    if not is_target_model(name):
+        return False
+    return bool(model_family(name) or media_spec(name))
 
 
 def model_rank(model: str) -> tuple[int, str]:
-    spec = model_family(model)
+    spec = model_family(model) or media_spec(model)
     return (spec.rank if spec else 9999, model.lower())
 
 
@@ -466,7 +636,7 @@ OFFICIAL_BASES = (
     "https://api.fireworks.ai/inference/v1",
 )
 BASE_CATALOG = tuple(dict.fromkeys(AGGREGATOR_BASES + OFFICIAL_BASES))
-ALL_FAMILIES = tuple(spec.family for spec in MODEL_SPECS)
+ALL_FAMILIES = tuple(spec.family for spec in MODEL_SPECS) + tuple(spec.family for spec in MEDIA_SPECS)
 PROVIDERS = {
     "OpenAI": ProviderSpec("openai", ("https://api.openai.com/v1",), ("GPT 6",), ("api.openai.com",)),
     "Anthropic": ProviderSpec("anthropic", ("https://api.anthropic.com/v1",), ("Claude Sonnet 4.5/5",), ("anthropic.com",)),
@@ -526,12 +696,26 @@ def probes_for_provider(provider: str, limit: int = 8) -> list[str]:
                   for probe in family.probes)[:limit]
 
 
+def target_window() -> tuple[str, str]:
+    """Окно свежести из TARGET_DATE_WINDOW (YYYY-MM-DD..YYYY-MM-DD)."""
+    raw = (CFG.target_date_window or "").strip()
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\s*\.\.\s*(\d{4}-\d{2}-\d{2})", raw)
+    if match:
+        return match.group(1), match.group(2)
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=max(1, CFG.fresh_window_days))
+    return start.isoformat(), end.isoformat()
+
+
 QUERY_QUALIFIERS = ("language:Python", "language:JavaScript", "language:TypeScript",
                     "filename:.env", "filename:config.py", "extension:json", "extension:yaml",
                     "extension:toml", "path:config", "filename:settings.json")
 QUERY_CONTEXTS = ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "ZHIPU_API_KEY",
                   "DASHSCOPE_API_KEY", "MINIMAX_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
                   "api_key", "base_url", "chat/completions")
+# 2.0: расширенный каталог — свежие ревизии и media-модели, а не только старые API.
+MEDIA_QUERY_CONTEXTS = ("api_key", "base_url", "IMAGE_API_KEY", "VIDEO_API_KEY", "TTS_API_KEY",
+                        "OPENAI_API_KEY", "image/generations", "audio/speech", "videos/generations")
 SEARCH_QUERY_SPECS = tuple(dict.fromkeys(
     [f'"{prefix}" "{context}" {qualifier}'
      for prefix in ("sk-proj-", "sk-ant-", "sk-or-v1-", "sk-")
@@ -539,6 +723,14 @@ SEARCH_QUERY_SPECS = tuple(dict.fromkeys(
     + [f'"{spec.probes[0]}" "{context}" {qualifier}'
        for spec in MODEL_SPECS for context in ("api_key", "base_url", "sk-")
        for qualifier in QUERY_QUALIFIERS]
+    # media: image / video / tts — ищем по актуальным именам моделей и endpoint
+    + [f'"{probe}" "{context}" {qualifier}'
+       for spec in MEDIA_SPECS for probe in spec.probes[:2]
+       for context in MEDIA_QUERY_CONTEXTS[:5]
+       for qualifier in ("language:Python", "filename:.env", "extension:json")]
+    + [f'"{spec.probes[0]}" "{context}" {qualifier}'
+       for spec in MEDIA_SPECS for context in MEDIA_QUERY_CONTEXTS[6:]
+       for qualifier in ("language:Python", "language:JavaScript", "filename:.env")]
     + [f'"sk-" "{urlsplit(base).hostname}" {qualifier}'
        for base in AGGREGATOR_BASES for qualifier in ("language:Python", "filename:.env", "extension:json")]
 ))
@@ -582,10 +774,13 @@ BASE_URL_RE = re.compile(
     r"api[_-]?endpoint|api[_-]?host|llm[_-]?base[_-]?url|chat[_-]?api[_-]?url)"
     r"[\"']?\s*[=:]\s*[\"']?(https?://[^\s<>\"'`]{8,})")
 RAW_API_URL_RE = re.compile(
-    r"(?i)(https?://[^\s<>\"'`]+/(?:api/)?(?:v\d+(?:[a-z0-9.-]*)|openai|compatible-mode|paas)"
-    r"(?:/[^\s<>\"'`]*)?)")
+    r"(?i)(https?://[^\s<>\"'`]+/(?:api/)?(?:v\d+(?:[a-z0-9.-]*)|openai|compatible-mode|paas|"
+    r"deployments|litellm|inference|chat|completions|responses|messages|moderations|"
+    r"images|audio|videos|embeddings|models)(?:/[^\s<>\"'`]*)?)")
 ENDPOINT_TAIL_RE = re.compile(
-    r"/(?:(?:chat/)?completions|messages|models|responses|generateContent|images/generations|videos/generations).*$",
+    r"/(?:(?:chat/)?completions|messages|models|responses|generateContent|images/generations|"
+    r"images/edits|images/variations|videos/generations|videos|audio/speech|audio/transcriptions|"
+    r"audio/translations|audio/voices|embeddings|rerank|moderations|chat|completions).*$",
     re.I)
 CONTEXT_MODEL_RE = re.compile(r"(?i)[\"']?model[\"']?\s*[:=]\s*[\"']?([^\"'\s,}]+)")
 BAD_URL_PARTS = ("example.com", "localhost", "127.0.0.1", "0.0.0.0", "raw.githubusercontent.com",
@@ -628,7 +823,10 @@ def normalize_base_url(raw: str, allow_http: bool = False) -> str:
         if any(part in value.lower() for part in BAD_URL_PARTS):
             if not (allow_http and parts.hostname in {"127.0.0.1", "localhost", "::1"}):
                 return ""
-        return urlunsplit((parts.scheme, parts.netloc, re.sub(r"/{2,}", "/", parts.path).rstrip("/"), "", ""))
+        path = re.sub(r"/{2,}", "/", parts.path).rstrip("/")
+        # 2.1: допускаем любые версионные и custom-пути; неполный суффикс чистим,
+        # но домен и версия сохраняются (например .../v1/chat -> .../v1).
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
     except ValueError:
         return ""
 
@@ -973,19 +1171,55 @@ def key_shape(secret: str) -> tuple[str, int, str]:
     return head.lower(), len(secret), shape
 
 
+ERROR_POLICY: dict[str, dict[str, Any]] = {
+    "denied": dict(action="Ключ отклонён провайдером; нужен новый credential", retry=30 * 86400, severity="fail"),
+    "forbidden": dict(action="Доступ запрещён (регион/IP/политика); ключ не подтверждён", retry=24 * 3600, severity="fail"),
+    "quota": dict(action="Исчерпана квота/баланс; проверять после пополнения", retry=4 * 3600, severity="warn"),
+    "ratelimit": dict(action="Лимит запросов; ждём Retry-After или cooldown базы", retry=120, severity="warn"),
+    "badmodel": dict(action="Модель несовместима; пробуем другую модель/протокол", retry=30 * 60, severity="warn"),
+    "protocol": dict(action="Endpoint не совместим с протоколом; пробуем chat/responses/anthropic", retry=30 * 60,
+                     severity="warn"),
+    "method": dict(action="Метод не поддерживается; пробуем следующую совместимость", retry=30 * 60, severity="warn"),
+    "transient": dict(action="Временная ошибка сервера/сети; будет повтор", retry=90 * 60, severity="warn"),
+    "redirect": dict(action="3xx/редирект или HTML вместо API; нужен корректный HTTPS base_url", retry=6 * 3600,
+                     severity="warn"),
+    "request": dict(action="Некорректный запрос/формат; проверьте base_url и протокол", retry=6 * 3600,
+                    severity="warn"),
+    "empty": dict(action="Ответ пуст или только reasoning; LIVE не засчитан", retry=30 * 60, severity="warn"),
+    "wrong": dict(action="Модель ответила, но не подтвердила 4; LIVE не засчитан", retry=30 * 60, severity="warn"),
+    "wrong_model": dict(action="Ответ 4 получен от неизвестного/выдуманного ID модели; LIVE не засчитан",
+                        retry=30 * 60, severity="warn"),
+    "internal": dict(action="Внутренняя ошибка проверки; будет повтор", retry=30 * 60, severity="warn"),
+    "error": dict(action="Необработанная ошибка API; будет повтор", retry=60 * 60, severity="warn"),
+}
+
+
+def error_policy(kind: str) -> dict[str, Any]:
+    return ERROR_POLICY.get(kind, ERROR_POLICY["error"])
+
+
 def error_kind(status: int, text: str) -> str:
     low = (text or "")[:5000].lower()
+    if 300 <= status < 400:
+        return "redirect"
     if status == 402 or (status in {401, 403, 429} and any(word in low for word in QUOTA_WORDS)):
         return "quota"
     if status == 429:
         return "ratelimit"
     if status in {401, 403}:
-        return "denied"
+        return "forbidden" if any(word in low for word in
+                                  ("forbidden", "ip not allowed", "region", "country")) else "denied"
     if status in {400, 404, 422} and any(word in low for word in BAD_MODEL_WORDS):
         return "badmodel"
+    if status == 405:
+        return "method"
+    if status in {400, 404, 415, 422, 501}:
+        return "protocol" if any(word in low for word in
+                                 ("unsupported", "not supported", "invalid url", "unknown endpoint",
+                                  "no route", "invalid path", "wrong method")) else "badmodel"
     if status in {408, 409, 425} or status >= 500:
         return "transient"
-    return "badmodel" if status in {400, 404, 422} else "error"
+    return "request" if status >= 400 else "error"
 
 
 @dataclass(slots=True)
@@ -1012,6 +1246,12 @@ class CheckResult:
 
 
 class Validator:
+    """2.0: быстрая проверка с явным разбором любой ошибки 3xx-5xx.
+
+    Правила неизменны: LIVE = подтверждённый ответ 4; /models и HTTP 200 сами
+    по себе доказательством не считаются; DEAD = отказ completion-probe.
+    """
+
     def __init__(self, settings: Settings, transport: Any = None, storage: Optional[SecureStorage] = None,
                  stop_event: Optional[threading.Event] = None):
         self.settings = settings
@@ -1021,7 +1261,68 @@ class Validator:
         self.untrusted: set[str] = set()
         self.checked_trust: set[str] = set()
         self.trust_lock = threading.Lock()
+        # per-base throttle: 429/5xx от одной базы не тормозит остальные
+        self._base_lock = threading.Lock()
+        self._base_cond = threading.Condition(self._base_lock)
+        self._base_blocked_until: dict[str, float] = {}
+        self._base_inflight: dict[str, int] = {}
+        self._model_cache_lock = threading.Lock()
+        self._model_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
+        self.database: Optional[Any] = None
+        self._stats_lock = threading.Lock()
+        self.stats: dict[str, int] = {
+            "keys": 0, "probes": 0, "answered": 0, "early_exits": 0, "control_probes": 0,
+            "trust_cache_hits": 0, "model_cache_hits": 0, "base_skips": 0,
+            "errors": 0, "protocol_fallbacks": 0, "live": 0, "retry": 0, "dead": 0, "quota": 0,
+        }
 
+    # ------------------------------------------------------------------ stats
+    def _bump(self, name: str, amount: int = 1) -> None:
+        with self._stats_lock:
+            self.stats[name] = self.stats.get(name, 0) + amount
+
+    def _wait_base(self, base: str) -> float:
+        with self._base_lock:
+            return max(0.0, self._base_blocked_until.get(base, 0.0) - time.time())
+
+    def throttle_base(self, base: str, seconds: float) -> None:
+        seconds = max(1.0, min(float(seconds), float(self.settings.max_retry_after)))
+        with self._base_lock:
+            self._base_blocked_until[base] = max(self._base_blocked_until.get(base, 0.0), time.time() + seconds)
+
+    def is_base_blocked(self, base: str) -> bool:
+        return self._wait_base(base) > 0
+
+    @contextlib.contextmanager
+    def _base_slot(self, base: str, limit: int) -> Any:
+        limit = max(1, int(limit))
+        with self._base_cond:
+            while self._base_inflight.get(base, 0) >= limit:
+                if self.stop_event.is_set():
+                    break
+                self._base_cond.wait(timeout=0.25)
+            self._base_inflight[base] = self._base_inflight.get(base, 0) + 1
+        try:
+            yield
+        finally:
+            with self._base_cond:
+                self._base_inflight[base] = max(0, self._base_inflight.get(base, 1) - 1)
+                self._base_cond.notify()
+
+    # ------------------------------------------------------------- model cache
+    def cached_models(self, base: str, secret: str) -> list[str]:
+        with self._model_cache_lock:
+            entry = self._model_cache.get((base, fingerprint(secret)))
+            if entry and entry[0] > time.time():
+                self._bump("model_cache_hits")
+                return list(entry[1])
+        return []
+
+    def remember_models(self, base: str, secret: str, models: Sequence[str], ttl: float = 300.0) -> None:
+        with self._model_cache_lock:
+            self._model_cache[(base, fingerprint(secret))] = (time.time() + ttl, list(models))
+
+    # --------------------------------------------------------------- helpers
     def db_secret(self, row: sqlite3.Row) -> str:
         value = str(row["secret"] or "")
         if SecureStorage.is_encrypted(value):
@@ -1030,10 +1331,96 @@ class Validator:
             return self.storage.decrypt(value)
         return value
 
+    @staticmethod
+    def model_style(provider: str, base: str, model: str) -> str:
+        kind = model_kind(model)
+        if kind == "tts":
+            return "tts"
+        if kind in {"image", "video"}:
+            return "media"
+        return api_style(provider, base, model)
+
+    def probe_tts(self, base: str, provider: str, secret: str, model: str) -> ProbeResult:
+        """TTS: синтез короткой фразы — доказательство существования модели."""
+        started = time.monotonic()
+        if self.stop_event.is_set():
+            return ProbeResult("transient", detail="Проверка остановлена")
+        body = {"model": model, "input": PROBE_TEXT, "voice": "alloy", "response_format": "mp3"}
+        try:
+            response = self.net.post(base.rstrip("/") + "/audio/speech",
+                                     headers=auth_headers(provider, secret, "openai"), json=body,
+                                     timeout=(4.0, self.settings.probe_timeout))
+        except requests.RequestException as exc:
+            return ProbeResult("transient", detail=f"Сеть: {type(exc).__name__}",
+                               latency_ms=max(1, int((time.monotonic() - started) * 1000)))
+        latency = max(1, int((time.monotonic() - started) * 1000))
+        code = int(response.status_code)
+        ctype = (response.headers.get("Content-Type") or "").lower()
+        content = getattr(response, "content", b"") or b""
+        if 200 <= code < 300 and len(content) > 256 and any(marker in ctype for marker in
+                                                             ("audio", "mpeg", "ogg", "wav", "octet-stream", "json")):
+            if not model_authentic(model):
+                return ProbeResult("wrong_model", latency_ms=latency, http_status=code,
+                                   detail=f"Модель '{model}' не прошла проверку оригинальности", protocol="tts")
+            return ProbeResult("ok", answer=f"audio/{len(content)} bytes", latency_ms=latency,
+                               http_status=code, detail=f"{model}: аудио получено", protocol="tts")
+        if 200 <= code < 300:
+            return ProbeResult("empty", latency_ms=latency, http_status=code,
+                               detail="TTS вернул пустой ответ", protocol="tts")
+        kind = error_kind(code, getattr(response, "text", "") or "")
+        return ProbeResult(kind, latency_ms=latency, http_status=code,
+                           detail=f"HTTP {code}: {RedactingFilter.TOKEN_RE.sub('[СЕКРЕТ СКРЫТ]', (getattr(response, 'text', '') or '')[:300])}",
+                           protocol="tts")
+
+    def probe_media(self, base: str, provider: str, secret: str, model: str) -> ProbeResult:
+        """Image/video: проверяем существование модели, пробуя /images/generations."""
+        started = time.monotonic()
+        if self.stop_event.is_set():
+            return ProbeResult("transient", detail="Проверка остановлена")
+        kind = model_kind(model)
+        path = "/images/generations" if kind == "image" else "/videos/generations"
+        body = {"model": model, "prompt": "a red circle on white background", "n": 1, "size": "1024x1024"}
+        try:
+            response = self.net.post(base.rstrip("/") + path,
+                                     headers=auth_headers(provider, secret, "openai"), json=body,
+                                     timeout=(4.0, self.settings.probe_timeout))
+        except requests.RequestException as exc:
+            return ProbeResult("transient", detail=f"Сеть: {type(exc).__name__}",
+                               latency_ms=max(1, int((time.monotonic() - started) * 1000)))
+        latency = max(1, int((time.monotonic() - started) * 1000))
+        code = int(response.status_code)
+        if 200 <= code < 300:
+            try:
+                payload = response.json()
+            except (ValueError, json.JSONDecodeError):
+                return ProbeResult("empty", latency_ms=latency, http_status=code,
+                                   detail="Медиа-ответ без JSON", protocol=kind)
+            has_asset = bool(payload.get("data") or payload.get("images") or payload.get("video")
+                             or payload.get("id") or payload.get("output"))
+            if has_asset:
+                if not model_authentic(model):
+                    return ProbeResult("wrong_model", latency_ms=latency, http_status=code,
+                                       detail=f"Модель '{model}' не прошла проверку оригинальности", protocol=kind)
+                return ProbeResult("ok", answer=f"{kind}: generated", latency_ms=latency, http_status=code,
+                                   detail=f"{model}: {kind}-ответ получен", protocol=kind)
+            return ProbeResult("empty", latency_ms=latency, http_status=code,
+                               detail="Медиа-ответ без результата", protocol=kind)
+        kind_name = error_kind(code, getattr(response, "text", "") or "")
+        return ProbeResult(kind_name, latency_ms=latency, http_status=code,
+                           detail=f"HTTP {code}: {RedactingFilter.TOKEN_RE.sub('[СЕКРЕТ СКРЫТ]', (getattr(response, 'text', '') or '')[:300])}",
+                           protocol=kind)
+
+    # ------------------------------------------------------------------ probe
     def probe(self, base: str, provider: str, secret: str, model: str,
-              protocol: str = "") -> ProbeResult:
-        """OpenAI chat/responses и Anthropic messages; auto не ослабляет proof."""
-        style = protocol or api_style(provider, base, model)
+              protocol: str = "", *, count: bool = True) -> ProbeResult:
+        """Chat/responses/anthropic/tts/media. Несовместимость → следующий вариант."""
+        if count:
+            self._bump("probes")
+        style = protocol or self.model_style(provider, base, model)
+        if style == "tts" or model_kind(model) == "tts":
+            return self.probe_tts(base, provider, secret, model)
+        if style == "media" or model_kind(model) in {"image", "video"}:
+            return self.probe_media(base, provider, secret, model)
         if style == "anthropic":
             attempts = [("anthropic", {"model": model, "max_tokens": 80,
                                       "messages": [{"role": "user", "content": PROBE_TEXT}]})]
@@ -1049,72 +1436,98 @@ class Validator:
                 attempts.append(("responses", responses))
         started = time.monotonic()
         last = ProbeResult("error", detail="Probe не выполнен")
-        for current_style, body in attempts:
+        for index, (current_style, body) in enumerate(attempts):
             if self.stop_event.is_set():
                 return ProbeResult("transient", detail="Проверка остановлена", protocol=current_style)
+            if base_path_broken := self.is_base_blocked(base):
+                return ProbeResult("ratelimit", detail="База на cooldown", retry_after=self._wait_base(base),
+                                   protocol=current_style)
             try:
                 response = self.net.post(endpoint_for(base, current_style),
                                          headers=auth_headers(provider, secret, current_style), json=body,
                                          timeout=(4.0, self.settings.probe_timeout))
             except requests.RequestException as exc:
+                self._bump("errors")
                 return ProbeResult("transient", detail=f"Сеть: {type(exc).__name__}",
-                                   latency_ms=max(1, int((time.monotonic() - started) * 1000)), protocol=current_style)
+                                   latency_ms=max(1, int((time.monotonic() - started) * 1000)),
+                                   protocol=current_style)
             latency = max(1, int((time.monotonic() - started) * 1000))
             code = int(response.status_code)
-            if code in {200, 201}:
+            if 300 <= code < 400:
+                # Редирект без follow: публичная страница вместо API — не ошибка ключа.
+                kind = error_kind(code, "")
+                last = ProbeResult("redirect", latency_ms=latency, http_status=code,
+                                   detail=f"HTTP {code}: редирект; проверьте base_url и протокол",
+                                   protocol=current_style)
+                continue
+            if 200 <= code < 300:
                 try:
                     payload = response.json()
                 except (ValueError, json.JSONDecodeError):
-                    return ProbeResult("invalid_reply", latency_ms=latency, http_status=code,
-                                       detail="HTTP 200 без JSON", protocol=current_style)
+                    last = ProbeResult("empty", latency_ms=latency, http_status=code,
+                                       detail="HTTP 200 без JSON — не ответ модели", protocol=current_style)
+                    continue
                 answer = parse_anthropic_answer(payload) if current_style == "anthropic" else parse_openai_answer(payload)
                 if not answer:
-                    return ProbeResult("invalid_reply", latency_ms=latency, http_status=code,
-                                       detail="Ответ пуст или содержит только reasoning", protocol=current_style)
+                    last = ProbeResult("empty", latency_ms=latency, http_status=code,
+                                       detail="Ответ пуст или только reasoning", protocol=current_style)
+                    continue
                 if not arithmetic_answer_ok(answer):
-                    return ProbeResult("wrong_reply", answer=answer[:160], latency_ms=latency, http_status=code,
+                    # Модель ответила, но не подтвердила 4: другой протокол не поможет.
+                    return ProbeResult("wrong", answer=answer[:160], latency_ms=latency, http_status=code,
                                        detail="Результат 4 не подтверждён", protocol=current_style)
+                if not model_authentic(model):
+                    return ProbeResult("wrong_model", answer=answer[:160], latency_ms=latency, http_status=code,
+                                       detail=f"Модель '{model}' не прошла проверку оригинальности (нецелевой/выдуманный ID)",
+                                       protocol=current_style)
                 return ProbeResult("ok", answer=answer[:160], latency_ms=latency, http_status=code,
                                    detail=f"{model}: получен ответ 4", protocol=current_style)
             kind = error_kind(code, response.text)
+            self._bump("errors")
             retry_after = None
             if code == 429:
                 try:
                     retry_after = min(3600.0, max(30.0, float(response.headers.get("Retry-After", "60"))))
                 except (TypeError, ValueError):
                     retry_after = 60.0
+                self.throttle_base(base, retry_after)
+            elif code == 503:
+                self.throttle_base(base, 5.0)
             last = ProbeResult(kind, latency_ms=latency, http_status=code,
-                               detail=f"HTTP {code}: {RedactingFilter.TOKEN_RE.sub('[СЕКРЕТ СКРЫТ]', response.text[:500])}",
+                               detail=f"HTTP {code}: {RedactingFilter.TOKEN_RE.sub('[СЕКРЕТ СКРЫТ]', response.text[:300])}",
                                retry_after=retry_after, protocol=current_style)
             low = response.text.lower()
-            # 401/403/quota/ratelimit/5xx относятся к ключу или серверу, не к
-            # выбору endpoint. Перебирать протокол в этих случаях бессмысленно.
-            if kind in {"denied", "quota", "ratelimit", "transient"}:
+            # Ключ/квота/сеть/редирект — не вопрос выбора endpoint.
+            if kind in {"denied", "forbidden", "quota", "ratelimit", "transient", "redirect"}:
                 break
             unsupported_tokens = (code in {400, 422} and "max_tokens" in low and "unsupported" in low)
             next_is_responses = current_style == "openai" and style in {"auto", "responses"}
-            if unsupported_tokens:
+            can_fallback = index + 1 < len(attempts)
+            if unsupported_tokens and can_fallback:
+                self._bump("protocol_fallbacks")
                 continue
-            if next_is_responses and (code in {400, 404, 405, 415, 422, 501} or kind == "badmodel"):
+            if next_is_responses and (code in {400, 404, 405, 415, 422, 501}
+                                      or kind in {"badmodel", "protocol", "method"}):
+                self._bump("protocol_fallbacks")
                 continue
             break
         return last
 
     def base_is_authenticating(self, base: str, provider: str, model: str = "",
                                secret: str = "", protocol: str = "") -> bool:
-        """Контроль тем же protocol и ключом той же формы, что у кандидата."""
-        identity = (base, protocol or api_style(provider, base, model), key_shape(secret) if secret else ())
+        """Контроль тем же protocol и формой ключа. True = база отличает ключи."""
+        style = protocol or self.model_style(provider, base, model)
+        identity = (base, style, key_shape(secret) if secret else ())
         with self.trust_lock:
             if identity in self.untrusted:
                 return False
             if identity in self.checked_trust:
+                self._bump("trust_cache_hits")
                 return True
             self.checked_trust.add(identity)
-        # Не подменяем модель при наличии реального probe: сервер может
-        # поддерживать только объявленную ревизию. Для ручного preflight без
-        # модели используем первый статический кандидат.
         probe_model = model or (probes_for_provider(provider, 1) or ["gpt-6"])[0]
         bogus = mutate_key(secret) if secret else BOGUS_PROBE_KEY
+        self._bump("control_probes")
         result = self.probe(base, provider, bogus, probe_model, protocol)
         if result.kind == "ok":
             with self.trust_lock:
@@ -1123,18 +1536,23 @@ class Validator:
             return False
         return True
 
-    def probe_models(self, base: str, provider: str, secret: str,
-                     models: Sequence[str]) -> list[tuple[str, ProbeResult]]:
-        order = {model: index for index, model in enumerate(models)}
-        results = []
-        with ThreadPoolExecutor(max_workers=max(1, min(4, len(models))), thread_name_prefix="unseenr-probe") as pool:
-            futures = {pool.submit(self.probe, base, provider, secret, model): model for model in models}
-            for future in as_completed(futures):
-                try:
-                    results.append((futures[future], future.result()))
-                except Exception:
-                    results.append((futures[future], ProbeResult("error", detail="Внутренняя ошибка probe")))
-        return sorted(results, key=lambda item: order.get(item[0], 999))
+    # ------------------------------------------------------------ model lists
+    def _collect_models(self, base: str, provider: str, secret: str, style: str) -> tuple[list[str], int, str]:
+        try:
+            response = self.net.get(base.rstrip("/") + "/models",
+                                    headers=auth_headers(provider, secret, style),
+                                    timeout=(4.0, self.settings.request_timeout))
+        except requests.RequestException:
+            return [], 0, "transient"
+        code = int(response.status_code)
+        if 300 <= code < 400:
+            return [], code, "redirect"
+        if 200 <= code < 300:
+            try:
+                return parse_models(response.json()), code, ""
+            except (ValueError, json.JSONDecodeError):
+                return [], code, "empty"
+        return [], code, error_kind(code, response.text)
 
     def candidate_bases(self, row: sqlite3.Row) -> list[str]:
         provider = str(row["provider"])
@@ -1144,127 +1562,268 @@ class Validator:
             offset = (int(row["id"]) + int(row["attempts"] or 0) * step) % len(bases)
             bases = bases[offset:] + bases[:offset]
         values = [str(row["base_url"] or ""), *parse_json(row["alternate_bases"], []), *bases]
-        return unique(normalize_base_url(base, self.settings.allow_insecure_http) for base in values)[:self.settings.validation_bases]
+        return unique(normalize_base_url(base, self.settings.allow_insecure_http)
+                      for base in values)[:self.settings.validation_bases]
 
+    def _candidate_models(self, base: str, provider: str, secret: str, style: str,
+                          context_models: Sequence[str]) -> tuple[list[str], list[str], int, str]:
+        discovered = self.cached_models(base, secret)
+        code, kind = 200, ""
+        if not discovered:
+            discovered, code, kind = self._collect_models(base, provider, secret, style)
+            if discovered:
+                self.remember_models(base, secret, discovered)
+        if discovered and self.database is not None:
+            with contextlib.suppress(Exception):
+                self.database.learn_models(discovered, source=f"models:{urlsplit(base).hostname or ''}")
+        learned: list[str] = []
+        if self.database is not None:
+            with contextlib.suppress(Exception):
+                learned = self.database.catalog_models(self.settings.validation_models * 4)
+        static = probes_for_provider(provider, self.settings.validation_models * 2)
+        candidates = unique(merge_models([*context_models, *discovered, *learned])
+                            + merge_models(static))
+        return candidates, discovered, code, kind
+
+    def _probe_group(self, base: str, provider: str, secret: str, style: str,
+                     models: Sequence[str], parallel: int, stop_on_ok: bool) -> list[tuple[str, ProbeResult]]:
+        results: list[tuple[str, ProbeResult]] = []
+        if not models:
+            return results
+        if len(models) == 1:
+            return [(models[0], self.probe(base, provider, secret, models[0], style))]
+        # Один base не должен получать десятки одновременных запросов.
+        nested = max(1, parallel)
+        with ThreadPoolExecutor(max_workers=nested, thread_name_prefix="unseenr-probe") as pool:
+            futures = {pool.submit(self.probe, base, provider, secret, model, style): model
+                       for model in models}
+            if stop_on_ok:
+                for future in as_completed(futures):
+                    model = futures[future]
+                    try:
+                        result = future.result()
+                    except Exception:
+                        result = ProbeResult("error", detail="Внутренняя ошибка probe")
+                    results.append((model, result))
+                    if result.kind == "ok" and arithmetic_answer_ok(result.answer):
+                        self._bump("early_exits")
+                        for pending in futures:
+                            pending.cancel()
+                        break
+            else:
+                for future in as_completed(futures):
+                    model = futures[future]
+                    try:
+                        results.append((model, future.result()))
+                    except Exception:
+                        results.append((model, ProbeResult("error", detail="Внутренняя ошибка probe")))
+        return results
+
+    def _try_base(self, base: str, provider: str, secret: str,
+                  context_models: Sequence[str]) -> dict[str, Any]:
+        effective_provider = provider if provider != "Generic" else provider_for_base(base)
+        if self.is_base_blocked(base):
+            self._bump("base_skips")
+            return {"base": base, "models": [], "kind": "ratelimit", "ratelimit": True,
+                    "blocked": True, "probes": [], "denials": [],
+                    "ratelimit_delay": max(1.0, self._wait_base(base))}
+        style = api_style(effective_provider, base, context_models[0] if context_models else "")
+        candidates, discovered, code, kind = self._candidate_models(base, effective_provider, secret, style,
+                                                                    context_models)
+        outcome: dict[str, Any] = {
+            "base": base, "models": discovered, "kind": kind, "http": code,
+            "probes": [], "denials": [], "ratelimit": kind == "ratelimit",
+            "quota": kind == "quota", "transient": kind in {"transient", "redirect"},
+            "discovered": discovered, "protocol": style,
+            "models_denied": int(kind in {"denied", "forbidden"} and not discovered),
+            "ratelimit_delay": 60.0 if kind == "ratelimit" else 0.0,
+        }
+        if kind == "ratelimit":
+            self.throttle_base(base, 60.0)
+            return outcome
+        if not candidates:
+            return outcome
+        models = candidates[:max(1, self.settings.validation_models)]
+        first_model = models[0]
+        first = self.probe(base, effective_provider, secret, first_model, style)
+        outcome["probes"].append((first_model, first))
+        if first.kind == "ratelimit" or first.http_status == 429:
+            self.throttle_base(base, first.retry_after or 60.0)
+            outcome.update(kind="ratelimit", ratelimit=True, http=first.http_status or code)
+            return outcome
+        if first.kind == "ok" and arithmetic_answer_ok(first.answer):
+            if not self.base_is_authenticating(base, effective_provider, first_model, secret, first.protocol):
+                return {**outcome, "untrusted": True, "probes": [], "denials": []}
+            self._bump("answered")
+            outcome.update(live=True, model=first_model, result=first, proof={
+                "model": first_model, "answer": first.answer,
+                "endpoint": urlsplit(base).hostname or base,
+                "proof": "chat_response_2_plus_2", "http_status": first.http_status,
+                "protocol": first.protocol, "answered": [[first_model, first.answer]],
+                "model_kind": model_kind(first_model),
+                "code": fingerprint(secret)})
+            return outcome
+        # Явный отказ ключа/квоты/сеть/редирект: другие модели на этом base не помогут.
+        if first.kind in {"denied", "forbidden", "quota", "transient", "redirect"}:
+            outcome["kind"] = first.kind
+            outcome["http"] = first.http_status or code
+            outcome["quota"] = first.kind == "quota"
+            outcome["transient"] = first.kind in {"transient", "redirect"}
+            if first.kind in {"denied", "forbidden"}:
+                outcome["denials"] = [{"base": base, "model": first_model, "http": first.http_status,
+                                       "kind": first.kind}]
+            return outcome
+        # Несовместимость endpoint/модели: пробуем остальные модели параллельно.
+        if models[1:]:
+            outcome["probes"].extend(self._probe_group(base, effective_provider, secret, first.protocol,
+                                                       models[1:], self.settings.probe_parallel,
+                                                       bool(self.settings.early_exit_probes)))
+        answers = [[model, item.answer] for model, item in outcome["probes"]
+                   if item.kind == "ok" and arithmetic_answer_ok(item.answer)]
+        if answers:
+            model, item = next((m, i) for m, i in outcome["probes"]
+                               if i.kind == "ok" and arithmetic_answer_ok(i.answer))
+            if not self.base_is_authenticating(base, effective_provider, first_model, secret, item.protocol):
+                return {**outcome, "untrusted": True, "probes": [], "denials": []}
+            self._bump("answered", len(answers))
+            outcome.update(live=True, model=model, result=item, proof={
+                "model": model, "answer": item.answer,
+                "endpoint": urlsplit(base).hostname or base,
+                "proof": "chat_response_2_plus_2", "http_status": item.http_status,
+                "protocol": item.protocol, "answered": answers,
+                "model_kind": model_kind(model),
+                "code": fingerprint(secret)})
+            return outcome
+        for model, item in outcome["probes"]:
+            outcome["quota"] = outcome["quota"] or item.kind == "quota"
+            outcome["transient"] = outcome["transient"] or item.kind in {"transient", "redirect"}
+            outcome["ratelimit"] = outcome["ratelimit"] or item.kind == "ratelimit"
+            if item.kind in {"denied", "forbidden"}:
+                outcome["denials"].append({"base": base, "model": model, "http": item.http_status,
+                                           "kind": item.kind})
+        outcome["http"] = outcome["probes"][-1][1].http_status or code
+        return outcome
+
+    # --------------------------------------------------------------- decision
     def check_key(self, row: sqlite3.Row) -> CheckResult:
         provider = canonical_provider(str(row["provider"]))
         secret = self.db_secret(row)
         context_models = merge_models(parse_json(row["context_models"], []))
         bases = self.candidate_bases(row)
+        self._bump("keys")
         if not bases:
             return CheckResult(RETRY, "Нет HTTPS base_url", retry_after=6 * 3600)
-        transient_errors = 0
-        quota_seen = False
-        rate_delay = None
-        # /models — вспомогательный endpoint. Он не может сам по себе убить
-        # ключ: DEAD требует отказа именно completion-probe.
-        completion_denials: list[dict[str, Any]] = []
-        model_denials = 0
-        probe_attempts = 0
-        last_http = 0
-        for base in bases:
-            if self.stop_event.is_set():
-                return CheckResult(RETRY, "Проверка остановлена", retry_after=30)
-            effective_provider = provider if provider != "Generic" else provider_for_base(base)
-            # Название credential не диктует transport неизвестному relay:
-            # Anthropic-compatible определяется по host/path, остальное — auto.
-            style = api_style(effective_provider, base, context_models[0] if context_models else "")
-            discovered = []
-            try:
-                response = self.net.get(base.rstrip("/") + "/models",
-                                        headers=auth_headers(effective_provider, secret, style),
-                                        timeout=(4.0, self.settings.request_timeout))
-                if response.status_code == 200:
+        if len(bases) == 1:
+            outcomes = [self._try_base(bases[0], provider, secret, context_models)]
+        else:
+            outcomes = []
+            with ThreadPoolExecutor(max_workers=min(len(bases), max(2, self.settings.validation_loop_workers * 2)),
+                                    thread_name_prefix="unseenr-base") as pool:
+                futures = {pool.submit(self._try_base, base, provider, secret, context_models): base
+                           for base in bases}
+                for future in as_completed(futures):
                     try:
-                        discovered = parse_models(response.json())
-                    except (ValueError, json.JSONDecodeError):
-                        pass
-                kind = error_kind(response.status_code, response.text) if response.status_code != 200 else ""
-                last_http = int(response.status_code)
-                quota_seen |= kind == "quota"
-                model_denials += kind == "denied"
-                transient_errors += kind == "transient"
-                if kind == "ratelimit":
-                    rate_delay = rate_delay or 60.0
-            except requests.RequestException:
-                transient_errors += 1
-            # /models и контекст важнее статических предположений: если сервер
-            # объявил конкретную ревизию, сначала проверяем именно её. Внутри
-            # каждой группы сохраняется приоритет семейства.
-            static = probes_for_provider(effective_provider, self.settings.validation_models * 2)
-            candidates = unique(merge_models([*context_models, *discovered])
-                                + merge_models(static))[:self.settings.validation_models]
-            if not candidates:
-                continue
-            # Сначала узнаём protocol по реальному ключу. Контрольный ключ той
-            # же формы отправляется на тот же endpoint и с той же моделью.
-            first_model = candidates[0]
-            first = self.probe(base, effective_provider, secret, first_model, style)
-            probe_attempts += 1
-            if not self.base_is_authenticating(base, effective_provider, first_model, secret, first.protocol):
-                break
-            results = [(first_model, first)]
-            remaining = candidates[1:]
-            if remaining:
-                with ThreadPoolExecutor(max_workers=max(1, min(4, len(remaining))), thread_name_prefix="unseenr-probe") as pool:
-                    futures = {pool.submit(self.probe, base, effective_provider, secret, model, first.protocol): model
-                               for model in remaining}
-                    for future in as_completed(futures):
-                        try:
-                            results.append((futures[future], future.result()))
-                        except Exception:
-                            results.append((futures[future], ProbeResult("error", detail="Внутренняя ошибка probe")))
-            probe_attempts += len(remaining)
-            order = {model: index for index, model in enumerate(candidates)}
-            results.sort(key=lambda item: order.get(item[0], 999))
-            answered = [[model, result.answer] for model, result in results
-                        if result.kind == "ok" and arithmetic_answer_ok(result.answer)]
-            confirmed = next(((model, result) for model, result in results if result.kind == "ok"), None)
-            if confirmed:
-                model, result = confirmed
-                if result.latency_ms and arithmetic_answer_ok(result.answer):
-                    proof = {"model": model, "answer": result.answer, "endpoint": urlsplit(base).hostname or base,
-                             "proof": "chat_response_2_plus_2", "http_status": result.http_status,
-                             "protocol": result.protocol, "answered": answered}
-                    return CheckResult(LIVE, f"Подтверждено: {model}, {result.latency_ms} мс",
-                                       base, unique(discovered + [item[0] for item in answered]), proof, result.latency_ms)
-            for model, result in results:
-                last_http = result.http_status or last_http
-                quota_seen |= result.kind == "quota"
-                transient_errors += result.kind == "transient"
-                if result.kind == "denied":
-                    completion_denials.append({"base": base, "model": model, "http": result.http_status})
-                if result.kind == "ratelimit":
-                    rate_delay = rate_delay or result.retry_after or 60.0
-            if quota_seen or rate_delay is not None:
-                break
+                        outcome = future.result()
+                    except Exception:
+                        outcome = {"base": futures[future], "probes": [], "denials": [], "kind": "internal"}
+                    outcomes.append(outcome)
+                    if outcome.get("live"):
+                        break
+        return self._decision(outcomes)
+
+    @staticmethod
+    def _kind_of(outcome: dict[str, Any]) -> str:
+        """Собирает худший/итоговый вид ошибки одного base."""
+        probes = outcome.get("probes") or []
+        kinds = [item.kind for _, item in probes if item.kind not in {"ok"}]
+        if not kinds and outcome.get("kind"):
+            kinds = [str(outcome["kind"])]
+        for candidate in ("forbidden", "denied", "quota", "ratelimit", "redirect", "transient",
+                          "protocol", "method", "badmodel", "request", "wrong_model", "empty", "wrong",
+                          "internal", "error"):
+            if candidate in kinds:
+                return candidate
+        return "error"
+
+    def _decision(self, outcomes: Sequence[dict[str, Any]]) -> CheckResult:
+        live = next((item for item in outcomes if item.get("live")), None)
+        if live is not None:
+            result = live["result"]
+            answered = live["proof"]["answered"]
+            self._bump("live")
+            return CheckResult(LIVE, f"Подтверждено: {live['model']}, {result.latency_ms} мс", live["base"],
+                               unique(live.get("discovered", []) + [item[0] for item in answered]),
+                               live["proof"], result.latency_ms)
+        completion_denials: list[dict[str, Any]] = []
+        for outcome in outcomes:
+            completion_denials.extend(outcome.get("denials", []))
+        error_kinds = Counter(self._kind_of(outcome) for outcome in outcomes if outcome.get("probes")
+                              or outcome.get("kind"))
+        probe_attempts = sum(len(outcome.get("probes", [])) for outcome in outcomes)
+        last_outcome = outcomes[-1] if outcomes else {}
+        last_base = str(last_outcome.get("base", ""))
+        last_model = ""
+        for outcome in outcomes:
+            if outcome.get("probes"):
+                last_model = outcome["probes"][-1][0]
         evidence = {"probes": probe_attempts, "completion_denials": completion_denials[:12],
-                    "models_denied": model_denials, "last_http": last_http,
-                    "last_base": locals().get("base", ""), "last_model": locals().get("model", "")}
-        last_base = str(evidence.get("last_base", ""))
-        last_model = str(evidence.get("last_model", ""))
-        if rate_delay is not None:
-            return CheckResult(RETRY, "Rate limit; назначена повторная проверка", last_base,
-                               [last_model] if last_model else [], retry_after=rate_delay, evidence=evidence)
-        if transient_errors:
-            return CheckResult(RETRY, f"Сетевые/временные ошибки: {transient_errors}", last_base,
-                               [last_model] if last_model else [], retry_after=self.settings.retry_min * 60, evidence=evidence)
-        if quota_seen:
+                    "models_denied": sum(int(item.get("models_denied", 0)) for item in outcomes),
+                    "last_http": max((item.get("http", 0) for item in outcomes), default=0),
+                    "last_base": last_base, "last_model": last_model,
+                    "bases": len(outcomes), "errors": dict(error_kinds), "v": 2}
+        # Приоритет: явные локальные причины; сеть и cooldown → RETRY.
+        if error_kinds.get("any") and "ratelimit" in error_kinds:
+            delay = max((item.get("ratelimit_delay") or 60.0) for item in outcomes)
+            self._bump("retry")
+            return CheckResult(RETRY, "429: cooldown базы; повтор автоматически", last_base,
+                               [last_model] if last_model else [],
+                               retry_after=delay, evidence=evidence)
+        if any(outcome.get("transient") for outcome in outcomes):
+            self._bump("retry")
+            return CheckResult(RETRY, "Сеть/редирект/5xx: временная причина; повтор", last_base,
+                               [last_model] if last_model else [],
+                               retry_after=self.settings.retry_min * 60, evidence=evidence)
+        if any(outcome.get("quota") for outcome in outcomes):
+            self._bump("quota")
             return CheckResult(QUOTA, "Квота/баланс/лимит", last_base,
-                               [last_model] if last_model else [], evidence=evidence)
+                               [last_model] if last_model else [], retry_after=self._retry_for("quota"),
+                               evidence=evidence)
         if completion_denials:
-            codes = sorted({item["http"] for item in completion_denials})
-            return CheckResult(DEAD, f"Completion отклонён провайдером: HTTP {','.join(map(str, codes))}",
-                               str(completion_denials[-1]["base"]), [str(completion_denials[-1]["model"])], evidence=evidence)
-        return CheckResult(RETRY, "Ни одна целевая модель не дала подтверждённого ответа 4", last_base,
-                           [last_model] if last_model else [], evidence=evidence)
+            kinds = {item["kind"] for item in completion_denials if item.get("kind")}
+            code = max(item["http"] for item in completion_denials)
+            last = completion_denials[-1]
+            if kinds == {"forbidden"}:
+                self._bump("retry")
+                return CheckResult(RETRY, f"403 Forbidden (регион/IP/политика): HTTP {code}; ключ не подтверждён",
+                                   last["base"], [last["model"]], retry_after=self._retry_for("forbidden"),
+                                   evidence=evidence)
+            self._bump("dead")
+            return CheckResult(DEAD, f"Completion отклонён провайдером: HTTP {code}",
+                               str(last["base"]), [str(last["model"])], evidence=evidence)
+        # Модель не совместима (404/405/400) или ответ не подтвердил 4 — RETRY.
+        worst = next((name for name in ("protocol", "method", "badmodel", "request", "wrong_model",
+                                       "empty", "wrong") if error_kinds.get(name)), "")
+        if worst:
+            policy = error_policy(worst)
+            self._bump("retry")
+            return CheckResult(RETRY, f"{worst}: {policy['action']}", last_base,
+                               [last_model] if last_model else [], retry_after=self._retry_for(worst),
+                               evidence=evidence)
+        self._bump("retry")
+        return CheckResult(RETRY, "Недостаточно данных: ни одна модель не ответила 4", last_base,
+                           [last_model] if last_model else [], retry_after=self.settings.retry_min * 60,
+                           evidence=evidence)
+
+    def _retry_for(self, kind: str) -> float:
+        return float(error_policy(kind).get("retry", 1800))
 
     def process(self, row: sqlite3.Row, database: "Database") -> CheckResult:
         try:
             result = self.check_key(row)
         except Exception as exc:
             LOG.exception("Ошибка проверки key_id=%s", row["id"])
-            result = CheckResult(RETRY, f"Внутренняя ошибка: {type(exc).__name__}", retry_after=600)
+            result = CheckResult(RETRY, f"Внутренняя ошибка: {type(exc).__name__}", retry_after=600,
+                                 evidence={"kind": "internal", "error": type(exc).__name__})
         database.record_check(int(row["id"]), result.status, result.detail, result.base_url,
                               result.models, result.proof, result.latency_ms, result.retry_after,
                               result.evidence)
@@ -1275,13 +1834,15 @@ class Validator:
 # SQLite persistence
 # ---------------------------------------------------------------------------
 class Database:
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, path: Path, storage: Optional[SecureStorage] = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.storage = storage
+        self._stat_cache: dict[str, tuple[float, Any]] = {}
+        self._cache_lock = threading.Lock()
         self.conn = sqlite3.connect(str(self.path), timeout=20, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -1346,6 +1907,21 @@ class Database:
                 detail TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS idx_unseenr_history ON check_history(key_id,checked_at DESC);
+            CREATE TABLE IF NOT EXISTS model_catalog (
+                model TEXT PRIMARY KEY,
+                family TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'text',
+                first_seen REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                seen_count INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_unseenr_models ON model_catalog(last_seen DESC, seen_count DESC);
+            CREATE TABLE IF NOT EXISTS notify_log (
+                key_id INTEGER NOT NULL,
+                sent_at REAL NOT NULL,
+                PRIMARY KEY(key_id, sent_at)
+            );
             """)
             history_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(check_history)")}
             if "evidence_json" not in history_columns:
@@ -1423,7 +1999,15 @@ class Database:
         now = time.time()
         with self.lock:
             for item in candidates:
+                # 2.1: фокус на Generic. Именитый провайдер не должен сужать
+                # перебор base/protocol: canonical_provider оставляем, если он
+                # уже определён по host, но предпочтение — авто-режиму.
                 provider = canonical_provider(item.provider)
+                if CFG.generic_bias and provider != "Generic" and item.base_url:
+                    host = (urlsplit(item.base_url).hostname or "").lower()
+                    spec = PROVIDERS.get(provider)
+                    if spec is not None and not any(marker in host for marker in spec.hosts):
+                        provider = "Generic"
                 existing = self.conn.execute("SELECT * FROM keys WHERE fingerprint=?",
                                              (fingerprint(item.secret),)).fetchone()
                 if existing is None:
@@ -1474,6 +2058,41 @@ class Database:
             self.conn.commit()
             return rows
 
+    def claim_batch_fair(self, limit: int, quotas: Optional[dict[str, int]] = None) -> list[sqlite3.Row]:
+        """2.0: квота на каждый статус — LIVE-перепроверки не тонут в бэклоге NEW."""
+        quotas = quotas or {"NEW": 16, "RETRY": 8, "QUOTA": 4, "LIVE": 4}
+        now = time.time()
+        limit = max(1, min(limit, 200))
+        with self.lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            picked: list[sqlite3.Row] = []
+            seen_ids: set[int] = set()
+            for status in ("NEW", "RETRY", "QUOTA", "LIVE"):
+                quota = max(1, min(int(quotas.get(status, 4)), limit))
+                for row in self.conn.execute(
+                        "SELECT * FROM keys WHERE status=? AND next_check_at<=? "
+                        "ORDER BY next_check_at ASC,id ASC LIMIT ?", (status, now, quota)).fetchall():
+                    seen_ids.add(int(row["id"]))
+                    picked.append(row)
+            if len(picked) < limit:
+                for row in self.conn.execute(
+                        "SELECT * FROM keys WHERE status IN ('NEW','RETRY','QUOTA','LIVE') "
+                        "AND next_check_at<=? ORDER BY next_check_at ASC,id ASC LIMIT ?",
+                        (now, limit * 2)).fetchall():
+                    if len(picked) >= limit:
+                        break
+                    if int(row["id"]) in seen_ids:
+                        continue
+                    seen_ids.add(int(row["id"]))
+                    picked.append(row)
+            picked = picked[:limit]
+            ids = [int(row["id"]) for row in picked]
+            if ids:
+                self.conn.execute(f"UPDATE keys SET status='CHECKING',claimed_at=?,updated_at=? "
+                                  f"WHERE id IN ({','.join('?' * len(ids))})", (now, now, *ids))
+            self.conn.commit()
+            return picked
+
     def requeue_stale_claims(self, stale_seconds: int = 900) -> int:
         cursor = self.execute(
             "UPDATE keys SET status='RETRY',next_check_at=?,claimed_at=NULL,"
@@ -1506,6 +2125,10 @@ class Database:
             else CFG.retry_min * 60 if status == RETRY else 30 * 86400)
         now = time.time()
         delay = max(10.0, min(float(delay), 45 * 86400.0))
+        if status == LIVE:
+            delay = max(60.0, min(delay, float(CFG.live_recheck_min * 60)))
+        elif status in {RETRY, QUOTA}:
+            delay = min(delay, float(CFG.max_retry_after))
         clean_detail = RedactingFilter.TOKEN_RE.sub("[СЕКРЕТ СКРЫТ]", detail)[:1800]
         with self.lock:
             row = self.conn.execute("SELECT context_models FROM keys WHERE id=?", (key_id,)).fetchone()
@@ -1525,6 +2148,7 @@ class Database:
                 (now, base_url, str(proof.get("model", "")), latency_ms, clean_detail,
                  safe_json(evidence or {}), key_id))
             self.conn.commit()
+            self._stat_cache.clear()
 
     def status_counts(self) -> dict[str, int]:
         counts = {status: 0 for status in STATUSES}
@@ -1610,9 +2234,68 @@ class Database:
             return self.conn.total_changes - before
 
     def filter_unseen(self, identities: Sequence[str]) -> list[str]:
+        """2.0: один запрос на пачку вместо N запросов — важно для больших файлов."""
+        unique_items = list(dict.fromkeys(item for item in identities if item))
+        result: list[str] = []
         with self.lock:
-            return [item for item in dict.fromkeys(identities)
-                    if not self.conn.execute("SELECT 1 FROM seen WHERE identity=?", (item,)).fetchone()]
+            for start in range(0, len(unique_items), 400):
+                chunk = unique_items[start:start + 400]
+                placeholders = ",".join("?" * len(chunk))
+                known = {str(row[0]) for row in self.conn.execute(
+                    f"SELECT identity FROM seen WHERE identity IN ({placeholders})", chunk)}
+                result.extend(item for item in chunk if item not in known)
+        return result
+
+    def learn_models(self, models: Sequence[str], source: str = "") -> int:
+        """2.1: каталог реально встреченных моделей (не только статический список)."""
+        now = time.time()
+        added = 0
+        with self.lock:
+            for model in dict.fromkeys(str(m).strip() for m in models if str(m).strip()):
+                if not is_target_model(model):
+                    continue
+                family = (model_family(model) or media_spec(model)).family if (model_family(model) or media_spec(model)) else ""
+                kind = model_kind(model) or "text"
+                cursor = self.conn.execute(
+                    "INSERT INTO model_catalog(model,family,kind,first_seen,last_seen,seen_count,source) "
+                    "VALUES(?,?,?,?,?,1,?) ON CONFLICT(model) DO UPDATE SET "
+                    "last_seen=excluded.last_seen,seen_count=seen_count+1,source=excluded.source",
+                    (model, family, kind, now, now, source[:80]))
+                added += 1 if cursor.rowcount else 0
+            self.conn.commit()
+        return added
+
+    def catalog_models(self, limit: int = 24, kind: str = "", fresh_only: bool = False) -> list[str]:
+        """Модели из каталога: свежие и часто встречающиеся — вперёд."""
+        cutoff = time.time() - max(1, CFG.fresh_window_days) * 86400 if fresh_only else 0.0
+        sql = ("SELECT model FROM model_catalog WHERE last_seen>=? "
+               + ("AND kind=? " if kind else "")
+               + "ORDER BY seen_count DESC,last_seen DESC LIMIT ?")
+        params: list[Any] = [cutoff]
+        if kind:
+            params.append(kind)
+        params.append(max(1, min(limit, 200)))
+        return [str(row["model"]) for row in self.query(sql, params)]
+
+    def catalog_stats(self) -> dict[str, int]:
+        rows = self.query("SELECT kind,COUNT(*) AS n FROM model_catalog GROUP BY kind")
+        result = {str(row["kind"]): int(row["n"]) for row in rows}
+        result["total"] = sum(result.values())
+        return result
+
+    def notify_once(self, key_id: int, window_min: int = 60) -> bool:
+        """Анти-спам: один и тот же ключ не уведомляется чаще окна."""
+        now = time.time()
+        with self.lock:
+            recent = self.conn.execute(
+                "SELECT 1 FROM notify_log WHERE key_id=? AND sent_at>? LIMIT 1",
+                (key_id, now - max(1, window_min) * 60)).fetchone()
+            if recent:
+                return False
+            self.conn.execute("INSERT OR REPLACE INTO notify_log(key_id,sent_at) VALUES(?,?)", (key_id, now))
+            self.conn.execute("DELETE FROM notify_log WHERE sent_at<?", (now - 7 * 86400,))
+            self.conn.commit()
+        return True
 
     def query_result(self, query_text: str, candidates: int, error: str = "") -> None:
         self.execute("INSERT INTO query_stats(query,runs,candidates,errors,last_run,last_error) VALUES(?,1,?,?,?,?) "
@@ -1677,7 +2360,10 @@ def valid_proof(row: sqlite3.Row) -> Optional[dict[str, Any]]:
     if row["status"] != LIVE or not row["latency_ms"]:
         return None
     proof = parse_json(row["proof_json"], {})
-    if not isinstance(proof, dict) or not is_target_model(str(proof.get("model", ""))):
+    model = str(proof.get("model", "")) if isinstance(proof, dict) else ""
+    if not isinstance(proof, dict) or not model_authentic(model):
+        return None
+    if not is_target_model(model):
         return None
     return proof if arithmetic_answer_ok(str(proof.get("answer", ""))) else None
 
@@ -1708,46 +2394,87 @@ def row_models(row: sqlite3.Row, proof: Optional[dict[str, Any]] = None) -> list
                          str(proof.get("model", "")) if proof else ""])
 
 
+KIND_ICON = {"text": "💬", "image": "🖼", "video": "🎬", "tts": "🔊"}
+
+
+def short_github(url: str, limit: int = 60) -> str:
+    """Компактная GitHub-ссылка: owner/repo/file без шума."""
+    if not url:
+        return ""
+    parsed = urlsplit(url)
+    if parsed.netloc.lower() not in {"github.com", "www.github.com", "raw.githubusercontent.com"}:
+        compact = (parsed.netloc + parsed.path).strip("/")
+        return compact[:limit] or url[:limit]
+    path = parsed.path.strip("/")
+    parts = path.split("/")
+    if len(parts) >= 4:
+        return f"{parts[0]}/{parts[1]}/…/{parts[-1]}"
+    return path[:limit] or url[:limit]
+
+
+def error_reason(detail: str) -> tuple[str, str]:
+    """Текст причины и решение по detail статуса (из реестра ошибок)."""
+    low = (detail or "").lower()
+    for kind in ("forbidden", "denied", "quota", "ratelimit", "redirect", "transient",
+                 "protocol", "method", "badmodel", "request", "empty", "wrong", "wrong_model"):
+        if kind in low:
+            policy = error_policy(kind)
+            return kind, str(policy["action"])
+    if "4" in detail and ("подтвержд" in low or "подтверждён" in low):
+        return "", ""
+    if "квот" in low or "баланс" in low:
+        return "quota", str(error_policy("quota")["action"])
+    if "сет" in low or "сетев" in low:
+        return "transient", str(error_policy("transient")["action"])
+    return "", ""
+
+
 def format_key_card(row: sqlite3.Row, database: Database, reveal: bool = True,
                     source: Optional[sqlite3.Row] = None) -> str:
-    """Telegram HTML: факты разделены, оформление не влияет на verdict."""
+    """Компактная Telegram-карточка: тип модели, доказательство, причина, источник."""
     proof = valid_proof(row)
     answered = answered_models(proof)
     discovered = merge_models(parse_json(row["discovered_models"], []))
     context = merge_models(parse_json(row["context_models"], []))
     secret = database.key_secret(row) if reveal else mask_secret(database.key_secret(row))
-    status_icon = {LIVE: "✅", QUOTA: "💳", DEAD: "❌", RETRY: "🔁", CHECKING: "⚙️", NEW: "🆕"}.get(row["status"], "🗂")
+    status = str(row["status"])
+    status_icon = {LIVE: "✅", QUOTA: "💳", DEAD: "❌", RETRY: "🔁", CHECKING: "⚙️", NEW: "🆕"}.get(status, "🗂")
     lines = [f"{status_icon} <b>{html.escape(provider_label(str(row['provider']), str(row['base_url'])))}</b> "
-             f"<code>#{row['id']}</code>", "",
-             f"<code>{html.escape(secret)}</code>", "",
-             "🌐 <b>Base URL</b>", f"<code>{html.escape(str(row['base_url'] or '—'))}</code>", "",
-             f"<b>Статус:</b> {status_icon} {html.escape(str(row['status']))}",
-             f"<i>{html.escape(str(row['detail'] or '—'))}</i>"]
+             f"<code>#{row['id']}</code> · <b>{html.escape(status)}</b>",
+             f"<code>{html.escape(secret)}</code>",
+             f"🌐 <code>{html.escape(str(row['base_url'] or '—'))}</code>"]
+    detail = str(row["detail"] or "—")
+    reason, fix = error_reason(detail)
+    if reason:
+        lines.append(f"⚠️ <b>{html.escape(reason)}</b>: {html.escape(detail[:220])}")
+        if fix:
+            lines.append(f"💡 {html.escape(fix)}")
+    else:
+        lines.append(f"💬 {html.escape(detail[:220])}")
     if proof:
         protocol = html.escape(str(proof.get("protocol") or "auto"))
         lines.append(f"⚡ <b>{row['latency_ms']} мс</b> · <code>{protocol}</code>")
     if answered:
-        lines.extend(["", f"💬 <b>Ответили модели · {len(answered)}</b>"])
-        lines.extend(f"• <code>{html.escape(model)}</code> → <b>{html.escape(answer)}</b>"
-                     for model, answer in answered[:12])
-        if len(answered) > 12:
-            lines.append(f"• …и ещё {len(answered) - 12}")
+        kinds = {item[0]: model_kind(item[0]) for item in answered}
+        lines.extend(["", f"💬 <b>Ответили · {len(answered)}</b>"])
+        lines.extend(f"{KIND_ICON.get(kinds.get(model, 'text'), '💬')} <code>{html.escape(model)}</code> "
+                     f"→ <b>{html.escape(answer)}</b>" for model, answer in answered[:10])
+        if len(answered) > 10:
+            lines.append(f"…и ещё {len(answered) - 10}")
     if discovered:
         lines.extend(["", f"🧠 <b>Обнаружены · {len(discovered)}</b>"])
-        lines.extend(f"• <code>{html.escape(model)}</code>" for model in discovered[:8])
+        lines.extend(f"{KIND_ICON.get(model_kind(model), '💬')} <code>{html.escape(model)}</code>"
+                     for model in discovered[:8])
         if len(discovered) > 8:
-            lines.append(f"• …и ещё {len(discovered) - 8}")
+            lines.append(f"…и ещё {len(discovered) - 8}")
     if context:
-        lines.extend(["", "🧩 <b>Из контекста</b>",
-                      f"<code>{html.escape(', '.join(context[:8]))}</code>"])
-    lines.extend(["", f"🕐 Найден: {relative_time(row['found_at'])}",
-                  f"🔄 Проверок: {row['attempts']} · ✅ {row['success_count']} · ❌ {row['failure_count']}"])
+        lines.extend(["", f"🧩 <b>Из контекста</b>: <code>{html.escape(', '.join(context[:8]))}</code>"])
     if source and source["source_url"]:
-        lines.extend(["", f"🔗 <b>{html.escape(str(source['source']))}</b>",
-                      f"<code>{html.escape(str(source['source_url'])[:240])}</code>"])
+        url = str(source["source_url"])
+        lines.extend(["", f"🔗 <b>{html.escape(str(source['source']))}</b> · "
+                      f"<code>{html.escape(short_github(url))}</code>"])
+    lines.extend(["", f"🕐 {relative_time(row['found_at'])} · 🔄 {row['attempts']} проверок"])
     return "\n".join(lines)
-
-
 def export_live_text(database: Database) -> tuple[str, int]:
     rows = [(row, proof) for row in database.live_rows(5000) if (proof := valid_proof(row)) is not None]
     providers = Counter(str(row["provider"]) for row, _ in rows)
@@ -1889,6 +2616,10 @@ class Discovery:
         if not text:
             return 0
         candidates = extract_candidates(text, source, url, self.settings.allow_insecure_http)
+        models = [item.context_model for item in candidates if item.context_model]
+        if models:
+            with contextlib.suppress(Exception):
+                self.db.learn_models(models, source=f"discovery:{source[:40]}")
         return self.db.add_candidates(candidates)[0]
 
     def search_github_code(self, query_text: str) -> tuple[int, str]:
@@ -1982,6 +2713,8 @@ class Discovery:
                                         timeout=(4, self.settings.request_timeout))
             except requests.RequestException as exc:
                 return 0, f"grep.app: {type(exc).__name__}"
+            except Exception as exc:
+                return 0, f"grep.app: сбой {type(exc).__name__}"
             if response.status_code not in {403, 429}:
                 break
             retry_header = response.headers.get("Retry-After", "")
@@ -2029,9 +2762,12 @@ class Discovery:
     def new_repositories(self, limit: int = 3) -> tuple[int, str]:
         if not self.tokens.tokens:
             return 0, "GH_TOKEN_* не заданы"
-        terms = " OR ".join(f'"{spec.probes[0]}"' for spec in MODEL_SPECS[:4])
+        start, end = target_window()
+        probes = [spec.probes[0] for spec in (*MODEL_SPECS[:4], *MEDIA_SPECS[:2])]
+        terms = " OR ".join(f'"{probe}"' for probe in probes)
         url = "https://api.github.com/search/repositories?" + urlencode({
-            "q": terms + " in:readme,description", "sort": "updated", "order": "desc", "per_page": limit})
+            "q": f"{terms} in:readme,description pushed:{start}..{end}",
+            "sort": "updated", "order": "desc", "per_page": limit})
         response = self.github(url)
         if response is None:
             return 0, "Поиск репозиториев остановлен"
@@ -2077,10 +2813,12 @@ class Discovery:
     def recent_commits(self, limit: int = 4) -> tuple[int, str]:
         if not self.tokens.tokens:
             return 0, "GH_TOKEN_* не заданы"
-        date = datetime.fromtimestamp(time.time() - 14 * 86400, tz=timezone.utc).strftime("%Y-%m-%d")
+        start, end = target_window()
         terms = " OR ".join(f'"{spec.probes[0]}"' for spec in MODEL_SPECS)
+        # 2.1: ищем именно свежие ревизии в окне target_date_window, а не всё подряд.
+        date_filter = f"committer-date:{start}..{end}"
         url = "https://api.github.com/search/commits?" + urlencode({
-            "q": terms + f" committer-date:>{date}", "sort": "committer-date", "order": "desc", "per_page": limit})
+            "q": terms + " " + date_filter, "sort": "committer-date", "order": "desc", "per_page": limit})
         response = self.github(url)
         if response is None:
             return 0, "Поиск коммитов остановлен"
@@ -2129,20 +2867,36 @@ class Discovery:
         return {"source": source, "new": found, "errors": [error] if error else []}
 
     def run_code_batch(self, size: int) -> dict[str, Any]:
+        """2.0: пул поисковых запросов; GitHub-лимиты и ротация — в github()."""
         queries = self.db.weighted_queries(size)
+        if not queries:
+            return {"queries": 0, "new": 0, "errors": []}
         total = 0
-        errors = []
-        for query_text in queries:
-            if self.stop_event.is_set():
-                break
+        errors: list[str] = []
+
+        def run_one(query_text: str) -> tuple[int, str]:
             try:
                 found, error = self.search_github_code(query_text)
             except Exception as exc:
                 found, error = 0, f"Сбой запроса: {type(exc).__name__}"
             self.db.query_result(query_text, found, error)
-            total += found
-            if error:
-                errors.append(error)
+            return found, error
+
+        workers = max(1, min(self.settings.discovery_workers, len(queries)))
+        if workers == 1 or self.stop_event.is_set():
+            for query_text in queries:
+                if self.stop_event.is_set():
+                    break
+                found, error = run_one(query_text)
+                total += found
+                if error:
+                    errors.append(error)
+            return {"queries": len(queries), "new": total, "errors": errors}
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="unseenr-discover") as pool:
+            for found, error in pool.map(run_one, queries):
+                total += found
+                if error:
+                    errors.append(error)
         return {"queries": len(queries), "new": total, "errors": errors}
 
     def smoke_test(self) -> dict[str, Any]:
@@ -2151,13 +2905,20 @@ class Discovery:
         if not self.tokens.tokens:
             report["github"] = {"ok": False, "detail": "GH_TOKEN_* не заданы"}
         else:
-            response = self.github("https://api.github.com/rate_limit")
+            try:
+                response = self.github("https://api.github.com/rate_limit")
+            except Exception as exc:
+                response = None
+                report["github"] = {"ok": False, "detail": f"сеть: {type(exc).__name__}"}
             if response is None:
-                report["github"] = {"ok": False, "detail": "остановлено"}
+                report["github"] = report["github"] or {"ok": False, "detail": "остановлено"}
             else:
                 report["github"] = {"ok": response.status_code == 200, "http": response.status_code,
                                     "tokens": self.tokens.status()}
-        found, error = self.grep_app('"gpt-6" "api_key"', mark_seen=False)
+        try:
+            found, error = self.grep_app('"gpt-6" "api_key"', mark_seen=False)
+        except Exception as exc:
+            found, error = 0, f"сеть: {type(exc).__name__}"
         report["grep_app"] = {"ok": not error, "detail": error or "HTTP 200, JSON обработан", "new": found}
         report["new_candidates"] = found
         report["ok"] = bool(report["github"].get("ok") and report["grep_app"]["ok"])
@@ -2174,16 +2935,22 @@ class Controller:
         self.stop_event = threading.Event()
         self.scan_requested = threading.Event()
         self.validator = Validator(settings, transport, database.storage, self.stop_event)
+        self.validator.database = database
         self.discovery = Discovery(settings, database, transport, self.stop_event)
         self.scan_lock = threading.Lock()
         self.validate_lock = threading.Lock()
         self.worker: Optional[threading.Thread] = None
         self.scanner: Optional[threading.Thread] = None
+        self.helpers: list[threading.Thread] = []
+        self.helper_stop = threading.Event()
+        self._stats_lock = threading.Lock()
         self.started_at = time.time()
         self.last_scan_at = 0.0
         self.last_cleanup_at = 0.0
         self.scan_stats: dict[str, Any] = {"running": False, "new": 0, "queries": 0, "errors": []}
         self.validation_stats: dict[str, Any] = {"processed": 0, "live": 0, "last": "—"}
+        self.tune_stats: dict[str, Any] = {"workers": settings.validation_workers, "adjusted": 0,
+                                           "reason": "старт", "avg_ms": 0.0, "sample": 0}
         self.live_callback: Optional[Callable[[int], None]] = None
         if not self.db.kv_get("scan_enabled"):
             self.db.kv_set("scan_enabled", "1" if settings.scan_enabled else "0")
@@ -2199,13 +2966,27 @@ class Controller:
         self.scanner = threading.Thread(target=self._scan_loop, name="unseenr-discovery", daemon=True)
         self.worker.start()
         self.scanner.start()
+        # 2.0: несколько validation-циклов не ждут текущий медленный batch.
+        loops = max(1, min(self.settings.validation_loops,
+                           self.db.setting_int("validation_loops", self.settings.validation_loops, 1, 8)))
+        self.helpers = []
+        for index in range(1, loops):
+            helper = threading.Thread(target=self._validation_loop,
+                                      name=f"unseenr-validation-{index}", daemon=True)
+            helper.start()
+            self.helpers.append(helper)
         self.db.audit("controller_started")
 
     def stop(self, timeout: float = 8) -> None:
         self.stop_event.set()
-        for worker in (self.worker, self.scanner):
+        self.helper_stop.set()
+        for worker in (self.worker, self.scanner, *self.helpers):
             if worker and worker.is_alive():
                 worker.join(timeout)
+        for client in (self.validator.net, self.discovery.net):
+            with contextlib.suppress(Exception):
+                if hasattr(client, "close") and client is not None:
+                    client.close()
         self.db.audit("controller_stopped")
 
     def scanning_enabled(self) -> bool:
@@ -2243,8 +3024,11 @@ class Controller:
         try:
             self.scan_stats = {"running": True, "new": 0, "queries": 0, "errors": []}
             size = self.db.setting_int("query_batch", self.settings.query_batch, 1, 20)
-            result = self.discovery.run_code_batch(size)
-            support = self.discovery.run_support_batch()
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="unseenr-scan") as pool:
+                code_future = pool.submit(self.discovery.run_code_batch, size)
+                support_future = pool.submit(self.discovery.run_support_batch)
+                result = code_future.result()
+                support = support_future.result()
             result["new"] += support["new"]
             result["errors"].extend(support["errors"])
             result["auxiliary"] = support["source"]
@@ -2265,44 +3049,95 @@ class Controller:
             return {"processed": 0, "live": 0}
         try:
             workers = self.db.setting_int("validation_workers", self.settings.validation_workers, 1, 24)
-            batch = self.db.claim_batch(max(workers, workers * 2))
+            quotas = {"NEW": self.settings.new_quota, "RETRY": self.settings.retry_quota,
+                      "QUOTA": max(2, self.settings.retry_quota // 2), "LIVE": self.settings.live_quota}
+            batch = self.db.claim_batch_fair(max(workers, workers * 2), quotas)
             if not batch:
                 return {"processed": 0, "live": 0}
             processed = live = 0
+            started = time.monotonic()
+            results: list[Any] = []
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="unseenr-check") as pool:
                 futures = {pool.submit(self.validator.process, row, self.db): row for row in batch}
                 for future in as_completed(futures):
                     row = futures[future]
                     try:
                         result = future.result()
+                        results.append(result)
                         processed += 1
                         live += int(result.status == LIVE)
                         self.validation_stats["last"] = f"id={row['id']}: {result.status}"
                         if result.status == LIVE and self.settings.notify_live and self.live_callback:
-                            try:
-                                self.live_callback(int(row["id"]))
-                            except Exception as exc:
-                                LOG.warning("LIVE notification key_id=%s: %s", row["id"], type(exc).__name__)
+                            should_notify = True
+                            if self.settings.notify_dedupe:
+                                try:
+                                    should_notify = self.db.notify_once(int(row["id"]),
+                                                                        self.settings.notify_window_min)
+                                except Exception:
+                                    should_notify = False
+                            if should_notify:
+                                try:
+                                    self.live_callback(int(row["id"]))
+                                except Exception as exc:
+                                    LOG.warning("LIVE notification key_id=%s: %s", row["id"], type(exc).__name__)
                     except Exception as exc:
                         LOG.exception("Validator future завершился ошибкой")
                         self.db.record_check(int(row["id"]), RETRY, f"Worker: {type(exc).__name__}", "", retry_after=600)
             self.validation_stats["processed"] += processed
             self.validation_stats["live"] += live
+            with contextlib.suppress(Exception):
+                self.auto_tune(len(batch), time.monotonic() - started, results)
             return {"processed": processed, "live": live}
         finally:
             self.validate_lock.release()
 
     def _validation_loop(self) -> None:
         self.run_validation_once()
-        while not self.stop_event.wait(3.0):
+        while not self.stop_event.wait(1.5):
             self.db.requeue_stale_claims()
             self.run_validation_once()
             if time.time() - self.last_cleanup_at >= 3600:
                 self.db.cleanup(self.db.setting_int("retention_days", self.settings.retention_days, 3, 4))
                 self.last_cleanup_at = time.time()
 
+    def auto_tune(self, batch_size: int, elapsed: float, results: Sequence[Any]) -> None:
+        """2.1: подстраивает число воркеров под реальную скорость и ошибки.
+
+        Правила простые и безопасные: не больше лимита, не меньше 2; при
+        массовых 429/сетевых ошибках уменьшаем, при быстрой и чистой работе —
+        поднимаем на 25%. Значение сохраняется в kv и переживает перезапуск.
+        """
+        if not self.settings.auto_tune or batch_size <= 0:
+            return
+        current = self.db.setting_int("validation_workers", self.settings.validation_workers, 1, 24)
+        low, high = 2, min(24, max(4, self.settings.validation_workers * 2))
+        statuses = Counter(getattr(item, "status", "") for item in results)
+        errors = sum(1 for item in results
+                     if getattr(item, "status", "") == RETRY
+                     and "сет" in str(getattr(item, "detail", "")).lower())
+        avg_ms = (elapsed / batch_size) * 1000.0
+        target = current
+        reason = "стабильно"
+        if errors >= max(2, batch_size // 3):
+            target = max(low, current - max(1, current // 3))
+            reason = "много сетевых ошибок"
+        elif statuses.get(QUOTA, 0) + statuses.get(DEAD, 0) >= max(2, batch_size // 2):
+            target = min(high, current + max(1, current // 4))
+            reason = "быстрые отказы, можно ускорить"
+        elif elapsed < 2.0 and batch_size >= current:
+            target = min(high, current + max(1, current // 4))
+            reason = "быстрый батч"
+        elif elapsed > 20.0 and avg_ms > 2000:
+            target = max(low, current - max(1, current // 5))
+            reason = "медленные ответы"
+        if target != current:
+            self.db.kv_set("validation_workers", str(target))
+            self.tune_stats["adjusted"] += 1
+        self.tune_stats.update(workers=target, reason=reason, avg_ms=round(avg_ms, 1), sample=batch_size)
+
     def status_snapshot(self) -> dict[str, Any]:
         return {"counts": self.db.status_counts(), "queue": self.db.ready_count(),
+                "tuning": dict(self.tune_stats), "catalog": self.db.catalog_stats(),
                 "scan_enabled": self.scanning_enabled(), "scan": dict(self.scan_stats),
                 "validation": dict(self.validation_stats), "tokens": self.discovery.tokens.status(),
                 "uptime": int(time.time() - self.started_at)}
@@ -2365,10 +3200,20 @@ class BotUI:
         return allowed
 
     @staticmethod
-    def markup(rows: Sequence[Sequence[tuple[str, str]]]) -> Any:
+    def url_button(text: str, url: str) -> Any:
+        return types.InlineKeyboardButton(text, url=url)
+
+    @staticmethod
+    def markup(rows: Sequence[Sequence[Any]]) -> Any:
         keyboard = types.InlineKeyboardMarkup()
         for row in rows:
-            keyboard.row(*(types.InlineKeyboardButton(text, callback_data=data) for text, data in row))
+            buttons = []
+            for item in row:
+                if isinstance(item, tuple):
+                    buttons.append(types.InlineKeyboardButton(item[0], callback_data=item[1]))
+                else:
+                    buttons.append(item)
+            keyboard.row(*buttons)
         return keyboard
 
     def value(self, name: str) -> int:
@@ -2396,6 +3241,8 @@ class BotUI:
                 f"🔑 LIVE: <b>{self.db.live_count()}</b> · ⏳ Очередь: <b>{self.db.ready_count()}</b>\n"
                 f"🔍 Поиск: <b>{'ВКЛ' if self.controller.scanning_enabled() else 'ВЫКЛ'}</b> · batch {self.value('query_batch')}\n"
                 f"🧹 Чистка: <b>{self.value('retention_days')} дня</b> · ✅ {counts[LIVE]} / ❌ {counts[DEAD]}\n"
+                f"⚙️ Профиль: <b>{html.escape(self.settings.speed_profile)}</b> · "
+                f"потоков {self.value('validation_workers')} · баз {self.settings.validation_bases}\n"
                 f"{self.BAR}\nПоследний цикл: {last}\n"
                 "LIVE = реальный ответ целевой модели с числом <b>4</b>.")
 
@@ -2507,6 +3354,7 @@ class BotUI:
             "cat": self.action_category, "qkey": self.action_queue_key,
             "qall": self.action_queue_all, "qpurge": self.action_queue_purge,
             "smoke": self.action_smoke,
+            "catalog": lambda call, args: self.safe_edit(call, self.catalog_text(), self.back_keyboard("admin")),
             "noop": lambda call, args: self.bot.answer_callback_query(call.id),
         })
 
@@ -2522,7 +3370,9 @@ class BotUI:
                 continue
             number = page * self.PAGE_SIZE + len(buttons) + 1
             provider = html.escape(str(row["provider"]))
-            lines.append(f"<b>{number}.</b> {provider} · <code>{html.escape(str(proof['model']))}</code> "
+            kind = model_kind(str(proof["model"]))
+            lines.append(f"<b>{number}.</b> {KIND_ICON.get(kind, '💬')} {provider} · "
+                         f"<code>{html.escape(str(proof['model']))}</code> "
                          f"· {row['latency_ms']} мс · {len(row_models(row, proof))} мод.")
             buttons.append([(f"{number} · {provider} · {proof['model']}", f"key:{row['id']}:{back_token(page)}")])
         if total == 0:
@@ -2601,10 +3451,13 @@ class BotUI:
             return "Запись уже удалена.", self.back_keyboard(target)
         source = self.db.one("SELECT source,source_url FROM sources WHERE key_id=? ORDER BY id LIMIT 1", (key_id,))
         text = format_key_card(row, self.db, reveal=True, source=source)
-        buttons = [[("🔄 Перепроверить", f"recheck:{key_id}:{back}"),
-                    ("🗑 Удалить", f"confirm:delete_key:{key_id}:{back}")],
-                   [("↩️ К списку", target), ("🏠 Меню", "main")]]
-        return text, self.markup(buttons)
+        rows = []
+        if source is not None and str(source["source_url"]).startswith(("http://", "https://")):
+            rows.append([self.url_button("🔗 Открыть источник", str(source["source_url"]))])
+        rows.append([("🔄 Перепроверить", f"recheck:{key_id}:{back}"),
+                     ("🗑 Удалить", f"confirm:delete_key:{key_id}:{back}")])
+        rows.append([("↩️ К списку", target), ("🏠 Меню", "main")])
+        return text, self.markup(rows)
 
     def action_key(self, call: Any, args: tuple[str, ...]) -> None:
         if args and args[0].isdigit():
@@ -2637,7 +3490,11 @@ class BotUI:
         lines = ["<b>📊 Статус</b>", self.BAR,
                  f"🔑 LIVE <b>{counts[LIVE]}</b> · 🆕 {counts[NEW]} · ⚙️ {counts[CHECKING]}",
                  f"🔁 {counts[RETRY]} · 💳 {counts[QUOTA]} · ❌ {counts[DEAD]}", self.BAR,
-                 f"Очередь: <b>{snapshot['queue']}</b> · потоков {self.value('validation_workers')}",
+                 f"Очередь: <b>{snapshot['queue']}</b> · потоков {self.value('validation_workers')} · "
+                 f"профиль {html.escape(self.settings.speed_profile)}",
+                 f"⚙️ Автотюнинг: {html.escape(str(snapshot.get('tuning', {}).get('reason', '—')))} · "
+                 f"{snapshot.get('tuning', {}).get('avg_ms', 0)} мс/ключ",
+                 f"🧠 Каталог моделей: {snapshot.get('catalog', {}).get('total', 0)}",
                  f"Проверено: {snapshot['validation']['processed']} · LIVE: {snapshot['validation']['live']}",
                  f"Последняя: {html.escape(str(snapshot['validation']['last']))}", self.BAR,
                  f"Поиск: {'ВКЛ' if snapshot['scan_enabled'] else 'ВЫКЛ'} · {'выполняется' if scan.get('running') else 'ожидает'}",
@@ -2651,6 +3508,23 @@ class BotUI:
         errors = scan.get("errors") or []
         if errors:
             lines.append("Ошибки: " + html.escape("; ".join(str(error) for error in errors[:3]))[:300])
+        return "\n".join(lines)
+
+    def catalog_text(self) -> str:
+        stats = self.db.catalog_stats()
+        start, end = target_window()
+        lines = [f"<b>🧠 Каталог моделей</b> · {stats.get('total', 0)}", self.BAR,
+                 f"Окно свежести: <code>{html.escape(start)}…{html.escape(end)}</code>",
+                 f"💬 text {stats.get('text', 0)} · 🖼 {stats.get('image', 0)} · "
+                 f"🎬 {stats.get('video', 0)} · 🔊 {stats.get('tts', 0)}", self.BAR]
+        for kind, title in (("text", "Текстовые"), ("image", "Image"), ("video", "Video"), ("tts", "TTS")):
+            models = self.db.catalog_models(12, kind=kind)
+            if not models:
+                continue
+            lines.append(f"<b>{title}</b>")
+            lines.extend(f"• <code>{html.escape(model)}</code>" for model in models)
+        if stats.get("total", 0) == 0:
+            lines.append("Пока пусто: каталог пополняется из /models и свежих находок.")
         return "\n".join(lines)
 
     def admin_text(self) -> str:
@@ -2669,7 +3543,8 @@ class BotUI:
         rows.extend([
             [("3 дня" + (" ✅" if days == 3 else ""), "set:retention_days:3"),
              ("4 дня" + (" ✅" if days == 4 else ""), "set:retention_days:4")],
-            [("🌐 Online smoke-test", "smoke"), ("🔐 GitHub tokens", "tokens")],
+            [("🧠 Каталог моделей", "catalog"), ("🌐 Online smoke-test", "smoke")],
+            [("🔐 GitHub tokens", "tokens"), ("⚙️ Автотюнинг", "status")],
             [("🗄 База", "dbinfo"), ("📜 Журнал", "audit")],
             [("🧹 Очистить сейчас", "cleanup:auto"), ("🗑 Удалить не-LIVE", "confirm:purge_dead")],
             [("⚠️ Очистить всё", "confirm:purge_all"), ("🏠 Меню", "main")],
@@ -2795,9 +3670,12 @@ class BotUI:
                 "2. GET /models только выбирает модель; LIVE он не даёт.\n"
                 "3. POST <code>2+2=?</code>; в ответе должно быть самостоятельное <b>4</b>.\n"
                 "4. Пустой HTTP 200, reasoning-only и неверная арифметика отклоняются.\n"
-                "5. Relay, отвечающий 200 на неверный ключ, блокируется.\n"
-                "6. LIVE перепроверяется; неудачные записи чистятся через 3–4 дня.\n"
-                "7. Полные ключи доступны только OWNER_ID в private chat.\n"
+                "5. ID модели проверяется на оригинальность: выдуманное имя не даёт LIVE.\n"
+                "6. Relay, отвечающий 200 на неверный ключ, блокируется.\n"
+                "7. Любая ошибка 3xx–5xx классифицируется: причина + решение + повтор.\n"
+                "8. Модели: text, image, video, tts (media-проверка отдельным endpoint).\n"
+                "9. LIVE перепроверяется; неудачные записи чистятся через 3–4 дня.\n"
+                "10. Полные ключи доступны только OWNER_ID в private chat.\n"
                 f"{self.BAR}\nКоманды: /menu /live /status /scan /stop /export /admin")
 
     def run(self) -> None:
@@ -3092,7 +3970,7 @@ class UnseenRTests(unittest.TestCase):
                              discovered_models=["glm-5.3-flash"], proof=proof, latency_ms=42)
         stored = self.db.get_key(row["id"])
         card = format_key_card(stored, self.db)
-        self.assertIn("Ответили модели · 2", card)
+        self.assertIn("Ответили · 2", card)
         self.assertIn("kimi-k3.1-pro", card)
         self.assertIn("Обнаружены", card)
         self.assertIn("responses", card)
@@ -3104,10 +3982,146 @@ class UnseenRTests(unittest.TestCase):
         self.db.record_check(row["id"], LIVE, "ok", row["base_url"], proof=proof, latency_ms=42)
         text, count = export_live_text(self.db)
         self.assertEqual(1, count)
-        self.assertIn("[1] OpenAI", text)
+        self.assertIn("[1] relay.example.org", text)
         self.assertIn("MODEL: gpt-6.2-astra | 42 мс | auto | ответ: 4", text)
         self.db.execute("UPDATE keys SET proof_json=? WHERE id=?", (safe_json({"model": "gpt-6", "answer": "2"}), row["id"]))
         self.assertEqual(0, export_live_text(self.db)[1])
+
+    def test_fake_model_id_never_live(self) -> None:
+        self.assertFalse(model_authentic("totally-fake-model"))
+        row = self.add_key()
+        base = row["base_url"]
+        self.http.add("get", base + "/models", json_response(200, {"data": [{"id": "totally-fake-model"}]}))
+        self.http.add("post", base + "/chat/completions", lambda kwargs: (
+            json_response(401, {"error": "bad key"}) if kwargs["headers"]["Authorization"].endswith(BOGUS_PROBE_KEY)
+            else json_response(200, {"choices": [{"message": {"content": "4"}}]})))
+        result = self.validator.process(row, self.db)
+        self.assertEqual(RETRY, result.status)
+        self.assertIsNone(valid_proof(self.db.get_key(row["id"])))
+
+    def test_universal_base_urls(self) -> None:
+        cases = {
+            "https://api.x.dev/v1/chat/completions": "https://api.x.dev/v1",
+            "https://api.x.dev/api/paas/v4": "https://api.x.dev/api/paas/v4",
+            "https://api.x.dev/openai/v1": "https://api.x.dev/openai/v1",
+            "https://api.x.dev/compatible-mode/v1": "https://api.x.dev/compatible-mode/v1",
+            "https://api.x.dev/custom/path/v9": "https://api.x.dev/custom/path/v9",
+            "https://api.x.dev/v1/images/generations": "https://api.x.dev/v1",
+            "https://api.x.dev/v1/audio/speech": "https://api.x.dev/v1",
+            "https://api.x.dev/v1/responses": "https://api.x.dev/v1",
+            "https://api.x.dev/v2": "https://api.x.dev/v2",
+            "https://api.x.dev/projects/p/deployments": "https://api.x.dev/projects/p/deployments",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(expected, normalize_base_url(raw), raw)
+        self.assertEqual("", normalize_base_url("https://example.com/v1"))
+        self.assertEqual("", normalize_base_url("http://api.x.dev/v1"))
+        self.assertEqual("", normalize_base_url("https://u:p@api.x.dev/v1"))
+
+    def test_generic_bias_moves_relay_to_generic(self) -> None:
+        self.db.add_candidates([Candidate("OpenAI", "sk-proj-BiasKeyXq7vN2mR9kL4pT8wZ3yC6bH5ff",
+                                         "https://relay.example.org/v1", "t", "u")])
+        row = self.db.one("SELECT provider FROM keys WHERE base_url=?", ("https://relay.example.org/v1",))
+        self.assertEqual("Generic", row["provider"])
+
+    def test_model_catalog_learns_and_ranks(self) -> None:
+        self.db.learn_models(["gpt-6.2-astra", "veo-3", "gpt-image-1", "text-embedding-3-small"], "test")
+        self.db.learn_models(["gpt-6.2-astra"], "test")
+        stats = self.db.catalog_stats()
+        self.assertGreaterEqual(stats["total"], 3)
+        self.assertEqual(1, stats["image"])
+        self.assertEqual(1, stats["video"])
+        self.assertEqual("gpt-6.2-astra", self.db.catalog_models(1)[0])
+        self.assertIn("gpt-image-1", self.db.catalog_models(10, kind="image"))
+
+    def test_notify_dedupe(self) -> None:
+        row = self.add_key()
+        self.assertTrue(self.db.notify_once(row["id"], 60))
+        self.assertFalse(self.db.notify_once(row["id"], 60))
+
+    def test_auto_tune_reduces_on_network_errors(self) -> None:
+        from types import SimpleNamespace
+        controller = Controller(dataclasses.replace(
+            CFG, owner_id=1, bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+            master_key="x", auto_tune=True), self.db)
+        self.db.kv_set("validation_workers", "8")
+        bad = [SimpleNamespace(status=RETRY, detail="Сеть: ConnectionError")] * 8
+        controller.auto_tune(8, 5.0, bad)
+        self.assertLess(int(self.db.kv_get("validation_workers")), 8)
+        good = [SimpleNamespace(status=DEAD, detail="401")] * 8
+        controller.auto_tune(8, 0.5, good)
+        self.assertGreaterEqual(int(self.db.kv_get("validation_workers")), 2)
+
+    def test_target_window_is_configured(self) -> None:
+        start, end = target_window()
+        self.assertRegex(start, r"^\d{4}-\d{2}-\d{2}$")
+        self.assertRegex(end, r"^\d{4}-\d{2}-\d{2}$")
+        self.assertLess(start, end)
+
+    def test_media_model_kinds(self) -> None:
+        for name, kind in (("gpt-6.2-astra", "text"), ("gpt-image-1", "image"), ("dall-e-3", "image"),
+                           ("veo-3", "video"), ("sora-2", "video"), ("kling-v2", "video"),
+                           ("tts-1", "tts"), ("gpt-4o-mini-tts", "tts")):
+            self.assertEqual(kind, model_kind(name), name)
+            self.assertTrue(is_target_model(name), name)
+        self.assertEqual("", model_kind("text-embedding-3-small"))
+        self.assertFalse(is_target_model("nvidia-nemotron-4"))
+
+    def test_model_authenticity_rejects_fake_ids(self) -> None:
+        self.assertFalse(model_authentic("model"))
+        self.assertFalse(model_authentic("auto"))
+        self.assertFalse(model_authentic("my-custom-model"))
+        self.assertTrue(model_authentic("gpt-6.2-astra"))
+        self.assertTrue(model_authentic("veo-3"))
+        # Подмена прокси: ответ 4 от выдуманной модели не даёт LIVE.
+        row = self.add_key()
+        base = row["base_url"]
+        self.http.add("get", base + "/models", json_response(200, {"data": [{"id": "gpt-6.2-astra"}]}))
+        self.http.add("post", base + "/chat/completions", lambda kwargs: (
+            json_response(401, {"error": "bad key"}) if kwargs["headers"]["Authorization"].endswith(BOGUS_PROBE_KEY)
+            else json_response(200, {"choices": [{"message": {"content": "4"}}]})))
+        result = self.validator.process(row, self.db)
+        self.assertNotEqual(LIVE, result.status)
+
+    def test_redirect_is_classified_and_never_live(self) -> None:
+        row = self.add_key()
+        base = row["base_url"]
+        self.http.add("get", base + "/models", json_response(302, "<html>moved</html>"))
+        self.http.add("post", base + "/chat/completions", json_response(302, "<html>moved</html>"))
+        result = self.validator.process(row, self.db)
+        self.assertEqual(RETRY, result.status)
+        self.assertEqual("redirect", error_kind(302, ""))
+        self.assertIn("редирект", result.detail.lower())
+
+    def test_every_http_error_has_policy(self) -> None:
+        for code in (300, 301, 400, 401, 402, 403, 404, 405, 408, 415, 422, 429, 500, 502, 503, 504):
+            kind = error_kind(code, "error")
+            self.assertIn(kind, ERROR_POLICY, code)
+            self.assertTrue(error_policy(kind)["action"], code)
+
+    def test_fair_claim_keeps_live_visible(self) -> None:
+        candidates = [Candidate("OpenAI", f"sk-proj-Fair{index}KeyXq7vN2mR9kL4pT8wZ3yC6bH5",
+                                "https://relay.example.org/v1", "offline-fixture", f"https://source.invalid/{index}")
+                      for index in range(6)]
+        self.db.add_candidates(candidates)
+        live = self.db.one("SELECT * FROM keys ORDER BY id LIMIT 1")
+        self.db.execute("UPDATE keys SET status='LIVE',next_check_at=0 WHERE id=?", (live["id"],))
+        batch = self.db.claim_batch_fair(4, {"NEW": 1, "RETRY": 1, "QUOTA": 1, "LIVE": 4})
+        ids = {int(row["id"]) for row in batch}
+        self.assertIn(int(live["id"]), ids)
+
+    def test_compact_card_shows_github_source_and_error_fix(self) -> None:
+        row = self.add_key()
+        self.db.execute("UPDATE keys SET detail=?,base_url=? WHERE id=?",
+                        ("denied: HTTP 401 invalid key", row["base_url"], row["id"]))
+        source = self.db.one("SELECT * FROM sources WHERE key_id=?", (row["id"],))
+        card = format_key_card(self.db.get_key(row["id"]), self.db, source=source)
+        self.assertIn("💡", card)
+        self.assertIn("🔗", card)
+        self.assertEqual("owner/repo/…/file.py",
+                         short_github("https://github.com/owner/repo/blob/main/dir/file.py"))
+        self.assertEqual("source.invalid/item",
+                         short_github("https://source.invalid/item"))
 
     def test_cleanup_and_stale_claim(self) -> None:
         row = self.add_key()
@@ -3234,7 +4248,10 @@ def check_configuration() -> int:
     print(f"GH_TOKEN_*: {len(CFG.gh_tokens)} (значения скрыты)")
     print(f"DB: {CFG.db_path}")
     print(f"Хранение неудач: {CFG.retention_days} дня; воркеры: {CFG.validation_workers}")
-    print(f"Целевых семейств: {len(MODEL_SPECS)}; поисковых запросов: {len(SEARCH_QUERY_SPECS)}")
+    print(f"Профиль: {CFG.speed_profile}; discovery-потоков: {CFG.discovery_workers}; "
+          f"probe-потоков: {CFG.probe_parallel}; баз на ключ: {CFG.validation_bases}")
+    print(f"Целевых семейств: {len(MODEL_SPECS)} текстовых + {len(MEDIA_SPECS)} media; "
+          f"поисковых запросов: {len(SEARCH_QUERY_SPECS)}")
     CFG.validate_for_run()
     CFG.db_path.parent.mkdir(parents=True, exist_ok=True)
     print("Конфигурация корректна; сетевые запросы не выполнялись.")
